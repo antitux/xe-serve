@@ -285,12 +285,15 @@ TARGETS = [
     # Muse Glimmer 1.5 (30B) + DFlash-2 Assistant + Native ViT-G/14 Vision Encoder: fractional_q4 (gs=256), NVFP4 (gs=16),
     # BF16, int4_affine/int8_symmetric (gs=32) vision, centered sandwich RMSNorm, QAT fractional_q4 (gs=32) global KV,
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
+    # 89 = 87 + 2 (gs-dynamic work: mg_q4_gemv_bf16_g32, mg_q4_gemv_f32_g32 per-lane-group
+    # q4 GEMV for gs=32 MLP/vocab slices; lands before the MG_DECODE128_ONLY guard -> both builds).
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     87, True, None),
+     89, True, None),
+    # 77 = 75 + 2 (same 2 kernels as above; both builds).
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
-     75, False, ("mg_",)),
+     77, False, ("mg_",)),
     # 8 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, scalar + XMX D128 attention,
     # SwiGLU, add, 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. 256-GRF, 0-spill gated.
     ("nemochonk_vision", "nemochonk_vision.cl",

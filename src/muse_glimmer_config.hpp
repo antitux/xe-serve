@@ -197,16 +197,21 @@ inline void detect_quant_format(const JsonVal& root,
 
         const bool is_frac_q4 = (method == "fractional_q4" || method.rfind("fractional_q4 ", 0) == 0);
         if (is_frac_q4) {
+            // fractional_q4 is group-size agnostic: the packed-weight layout is gs-independent
+            // (weight_packed is [N, K/2] U8 regardless of gs); only the scale/offset tensors
+            // vary ([N, K/gs]). Accept any power-of-two gs >= 16 and carry it through so the
+            // loader slices scales by the model's declared group size (e.g. gs=32).
             int gs = 256;
             const bool has_gs = (lm_obj && extract_group_size(*lm_obj, gs)) || extract_group_size(obj, gs);
-            if (has_gs && gs != 256) {
-                throw std::runtime_error(std::string(ctx) + ": fractional_q4 requires group_size=256 (got " +
+            if (!has_gs) gs = 256; // default for legacy checkpoints that omit group_size
+            if (gs < 16 || (gs & (gs - 1)) != 0) {
+                throw std::runtime_error(std::string(ctx) + ": fractional_q4 group_size must be a power of two >= 16 (got " +
                                          std::to_string(gs) + ")");
             }
             if (lm_obj) extract_kv_group_size(*lm_obj);
             extract_kv_group_size(obj);
             out_fmt = MuseQuantFormat::FRACTIONAL_Q4;
-            out_weight_group_size = 256;
+            out_weight_group_size = gs;
             matched = true;
             return;
         }
@@ -319,7 +324,7 @@ struct MuseGlimmerConfig {
     int video_token_id = 200013;
 
     MuseQuantFormat quant_format = MuseQuantFormat::BF16;
-    int weight_group_size = 0; // 0 = BF16, 256 = FRACTIONAL_Q4, 16 = NVFP4
+    int weight_group_size = 0; // 0 = BF16, FRACTIONAL_Q4 = model-declared gs (256/128/32...), 16 = NVFP4
     int kv_group_size = 32;
 
     bool is_global_layer(int l) const {
@@ -621,8 +626,9 @@ struct MuseGlimmerConfig {
                 throw std::runtime_error("MuseGlimmer: eos_token_id out of vocab_size range");
             }
         }
-        if (quant_format == MuseQuantFormat::FRACTIONAL_Q4 && weight_group_size != 256) {
-            throw std::runtime_error("MuseGlimmer: fractional_q4 requires weight_group_size=256");
+        if (quant_format == MuseQuantFormat::FRACTIONAL_Q4 &&
+            (weight_group_size < 16 || (weight_group_size & (weight_group_size - 1)) != 0)) {
+            throw std::runtime_error("MuseGlimmer: fractional_q4 requires weight_group_size to be a power of two >= 16");
         }
         if (quant_format == MuseQuantFormat::NVFP4 && weight_group_size != 16) {
             throw std::runtime_error("MuseGlimmer: NVFP4 requires weight_group_size=16");

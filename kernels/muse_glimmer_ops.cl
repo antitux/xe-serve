@@ -28,6 +28,14 @@
 #define MG_SG 16
 #define MG_LOG2E 1.4426950408889634f
 
+// log2 of a power-of-two integer (gs is always 16/32/64/128/256...). Used to derive the
+// group-index shift from a runtime group size so q4 kernels can be gs-dynamic.
+inline int mg_ilog2(int v) {
+    int r = 0;
+    while ((1 << r) < v) ++r;
+    return r;
+}
+
 inline float mg_bf2f(ushort b) { return intel_convert_as_bfloat16_float(b); }
 
 inline ushort mg_f2bf(float f) { return intel_convert_bfloat16_as_ushort(f); }
@@ -188,14 +196,15 @@ kernel void mg_q4_embed_bf16(
     const global half*   restrict Woff,
     const global int*    restrict ids,
     global ushort*       restrict out,
-    const int M, const int D, const int apply_norm, const float eps
+    const int M, const int D, const int apply_norm, const float eps, const int gs
 ) {
     const int m = (int)get_group_id(0);
     if (m >= M) return;
     const int tid = (int)get_local_id(0);
     const int id = ids[m];
     const int D2 = D >> 1;
-    const int G  = D >> 8;
+    const int G  = D / gs;            // group count per row (gs-dynamic; was D >> 8 for gs=256)
+    const int gshift = mg_ilog2(gs) - 1;  // byte index i -> group i >> gshift (gs=256 -> 6: byte i covers weights 2i,2i+1)
     global ushort* dst = out + (size_t)m * (size_t)D;
 
     if (id < 0) {
@@ -210,7 +219,7 @@ kernel void mg_q4_embed_bf16(
     if (!apply_norm) {
         for (int i = tid; i < D2; i += 256) {
             const uint b = (uint)wrow[i];
-            const int g = i >> 7;
+            const int g = i >> gshift;
             const float sc  = (float)srow[g];
             const float off = (float)orow[g];
             const float v0 = ((float)(b & 15u) + off) * sc;
@@ -224,7 +233,7 @@ kernel void mg_q4_embed_bf16(
     float sum2 = 0.0f;
     for (int i = tid; i < D2; i += 256) {
         const uint b = (uint)wrow[i];
-        const int g = i >> 7;
+        const int g = i >> gshift;
         const float sc  = (float)srow[g];
         const float off = (float)orow[g];
         const float v0 = ((float)(b & 15u) + off) * sc;
@@ -246,7 +255,7 @@ kernel void mg_q4_embed_bf16(
 
     for (int i = tid; i < D2; i += 256) {
         const uint b = (uint)wrow[i];
-        const int g = i >> 7;
+        const int g = i >> gshift;
         const float sc  = (float)srow[g] * inv;
         const float off = (float)orow[g];
         const float v0 = ((float)(b & 15u) + off) * sc;
@@ -695,6 +704,8 @@ kernel void mg_post_norm_add_bf16(
 // ============================================================================================================
 
 // 6. fractional_q4 (gs=256) GEMV -> BF16 (1 row/SG, 8 rows/WG; transposed Wsc_T/Woff_T [G, N]).
+//    NOTE: gs=256-only (whole-SG-shared-group layout: 16 lanes x uint2 = 256 weights = 1 group).
+//    Finer group sizes (128/32) use the per-lane-group mg_q4_gemv_bf16_g* kernels below.
 // Grid: (ceil(N / 8), 1, 1), Local: (128, 1, 1)
 __attribute__((reqd_work_group_size(128, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(MG_SG)))
@@ -774,6 +785,121 @@ kernel void mg_q4_gemv_bf16(
                 const float8 a1 = mg_unpack_bf16_8(xp[1]);
                 acc3 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1),
                                mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)), sc, acc3);
+            }
+        }
+        const float t0 = sub_group_reduce_add(acc0);
+        const float t1 = (rem > 1) ? sub_group_reduce_add(acc1) : 0.0f;
+        const float t2 = (rem > 2) ? sub_group_reduce_add(acc2) : 0.0f;
+        const float t3 = (rem > 3) ? sub_group_reduce_add(acc3) : 0.0f;
+        if (lane == 0) {
+            y[(size_t)(m0 + 0) * (size_t)N + (size_t)n] = mg_f2bf(t0);
+            if (rem > 1) y[(size_t)(m0 + 1) * (size_t)N + (size_t)n] = mg_f2bf(t1);
+            if (rem > 2) y[(size_t)(m0 + 2) * (size_t)N + (size_t)n] = mg_f2bf(t2);
+            if (rem > 3) y[(size_t)(m0 + 3) * (size_t)N + (size_t)n] = mg_f2bf(t3);
+        }
+    }
+}
+
+// 6b. fractional_q4 (gs=32) GEMV -> BF16 (1 row/SG, 8 rows/WG; transposed Wsc_T/Woff_T [G, N]).
+//     Per-lane-group structure (NVFP4 gs=16 template): each lane owns whole groups, so the group
+//     index varies per lane. A gs=32 group is 32 weights = 32 nibbles = 16 B = 1 uint4 load; the
+//     lane loops b = lane, lane+16, ... over the K/32 groups. Algebraic identity (per group):
+//     sum(x * (q + off) * sc) = (dot(x, q) + off * sum(x)) * sc.
+//     Used for fine-grained MLP slices (e.g. intermediate 19968/4 = 4992, 4992 % 256 != 0 but % 32 == 0).
+// Grid: (ceil(N / 8), 1, 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_gemv_bf16_g32(
+    const global ushort* restrict x,
+    const global uchar*  restrict Wp,
+    const global half*   restrict Wsc_T,
+    const global half*   restrict Woff_T,
+    global ushort*       restrict y,
+    const int M, const int K, const int N
+) {
+    const int n = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (n >= N) return;
+
+    const int K2  = K >> 1;
+    const int K32 = K >> 5;             // group count per row (gs=32)
+    const global uchar* wrow = Wp       + (size_t)n * (size_t)K2;
+
+    if (M == 1) {
+        float acc = 0.0f;
+        for (int b = lane; b < K32; b += 16) {
+            const size_t gn = (size_t)b * (size_t)N + (size_t)n;
+            const float sc  = (float)Wsc_T[gn];
+            const float off = (float)Woff_T[gn];
+            const uint4 wv = *(const global uint4*)(wrow + ((size_t)b << 4));   // 16 B = 32 nibbles = 1 group
+            const global uint4* xp = (const global uint4*)(x + ((size_t)b << 5)); // 32 bf16 = 64 B
+            const float8 x0 = mg_unpack_bf16_8(xp[0]);
+            const float8 x1 = mg_unpack_bf16_8(xp[1]);
+            const float8 x2 = mg_unpack_bf16_8(xp[2]);
+            const float8 x3 = mg_unpack_bf16_8(xp[3]);
+            const float dq = mg_dot_f8_q4u32(x0, wv.x) + mg_dot_f8_q4u32(x1, wv.y)
+                           + mg_dot_f8_q4u32(x2, wv.z) + mg_dot_f8_q4u32(x3, wv.w);
+            const float sx = mg_sum_f8(x0) + mg_sum_f8(x1) + mg_sum_f8(x2) + mg_sum_f8(x3);
+            acc = fma(fma(off, sx, dq), sc, acc);
+        }
+        const float tot = sub_group_reduce_add(acc);
+        if (lane == 0) y[n] = mg_f2bf(tot);
+        return;
+    }
+
+    for (int m0 = 0; m0 < M; m0 += 4) {
+        const int rem = min(4, M - m0);
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        const global ushort* x_r0 = x + (size_t)m0 * (size_t)K;
+        const global ushort* x_r1 = (rem > 1) ? (x_r0 + (size_t)K) : x_r0;
+        const global ushort* x_r2 = (rem > 2) ? (x_r0 + (size_t)2 * (size_t)K) : x_r0;
+        const global ushort* x_r3 = (rem > 3) ? (x_r0 + (size_t)3 * (size_t)K) : x_r0;
+
+        for (int b = lane; b < K32; b += 16) {
+            const size_t gn = (size_t)b * (size_t)N + (size_t)n;
+            const float sc  = (float)Wsc_T[gn];
+            const float off = (float)Woff_T[gn];
+            const uint4 wv = *(const global uint4*)(wrow + ((size_t)b << 4));
+            const size_t xoff = (size_t)b << 5;
+            {
+                const global uint4* xp = (const global uint4*)(x_r0 + xoff);
+                const float8 a0 = mg_unpack_bf16_8(xp[0]);
+                const float8 a1 = mg_unpack_bf16_8(xp[1]);
+                const float8 a2 = mg_unpack_bf16_8(xp[2]);
+                const float8 a3 = mg_unpack_bf16_8(xp[3]);
+                acc0 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1) + mg_sum_f8(a2) + mg_sum_f8(a3),
+                               mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)
+                               + mg_dot_f8_q4u32(a2, wv.z) + mg_dot_f8_q4u32(a3, wv.w)), sc, acc0);
+            }
+            if (rem > 1) {
+                const global uint4* xp = (const global uint4*)(x_r1 + xoff);
+                const float8 a0 = mg_unpack_bf16_8(xp[0]);
+                const float8 a1 = mg_unpack_bf16_8(xp[1]);
+                const float8 a2 = mg_unpack_bf16_8(xp[2]);
+                const float8 a3 = mg_unpack_bf16_8(xp[3]);
+                acc1 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1) + mg_sum_f8(a2) + mg_sum_f8(a3),
+                               mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)
+                               + mg_dot_f8_q4u32(a2, wv.z) + mg_dot_f8_q4u32(a3, wv.w)), sc, acc1);
+            }
+            if (rem > 2) {
+                const global uint4* xp = (const global uint4*)(x_r2 + xoff);
+                const float8 a0 = mg_unpack_bf16_8(xp[0]);
+                const float8 a1 = mg_unpack_bf16_8(xp[1]);
+                const float8 a2 = mg_unpack_bf16_8(xp[2]);
+                const float8 a3 = mg_unpack_bf16_8(xp[3]);
+                acc2 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1) + mg_sum_f8(a2) + mg_sum_f8(a3),
+                               mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)
+                               + mg_dot_f8_q4u32(a2, wv.z) + mg_dot_f8_q4u32(a3, wv.w)), sc, acc2);
+            }
+            if (rem > 3) {
+                const global uint4* xp = (const global uint4*)(x_r3 + xoff);
+                const float8 a0 = mg_unpack_bf16_8(xp[0]);
+                const float8 a1 = mg_unpack_bf16_8(xp[1]);
+                const float8 a2 = mg_unpack_bf16_8(xp[2]);
+                const float8 a3 = mg_unpack_bf16_8(xp[3]);
+                acc3 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1) + mg_sum_f8(a2) + mg_sum_f8(a3),
+                               mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)
+                               + mg_dot_f8_q4u32(a2, wv.z) + mg_dot_f8_q4u32(a3, wv.w)), sc, acc3);
             }
         }
         const float t0 = sub_group_reduce_add(acc0);
@@ -888,6 +1014,134 @@ kernel void mg_q4_gemv_f32(
                     const float8 a0 = mg_unpack_bf16_8(xp[0]), a1 = mg_unpack_bf16_8(xp[1]);
                     acc3 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1),
                                    mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)), sc, acc3);
+                }
+            }
+            const float t0 = sub_group_reduce_add(acc0);
+            const float t1 = (rem > 1) ? sub_group_reduce_add(acc1) : 0.0f;
+            const float t2 = (rem > 2) ? sub_group_reduce_add(acc2) : 0.0f;
+            const float t3 = (rem > 3) ? sub_group_reduce_add(acc3) : 0.0f;
+            if (lane == 0) {
+                y[(size_t)(m0 + 0) * (size_t)N + (size_t)n] = mg_softcap(t0, out_mult, softcap);
+                if (rem > 1) y[(size_t)(m0 + 1) * (size_t)N + (size_t)n] = mg_softcap(t1, out_mult, softcap);
+                if (rem > 2) y[(size_t)(m0 + 2) * (size_t)N + (size_t)n] = mg_softcap(t2, out_mult, softcap);
+                if (rem > 3) y[(size_t)(m0 + 3) * (size_t)N + (size_t)n] = mg_softcap(t3, out_mult, softcap);
+            }
+        }
+    }
+}
+
+// 7b. fractional_q4 (gs=32) LM-Head GEMV -> FP32 with fused out_mult & softcap.
+//     Per-lane-group structure (NVFP4 gs=16 template), 2 rows/SG (16 rows/WG), transposed Wsc_T/Woff_T [G, N].
+//     A gs=32 group is 32 weights = 32 nibbles = 16 B = 1 uint4 load; lane loops b = lane, lane+16, ...
+//     over the K/32 groups. Used for fine-grained lm_head / vocab slices where K % 256 != 0 but % 32 == 0.
+// Grid: (ceil(N / 16), 1, 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_gemv_f32_g32(
+    const global ushort* restrict x,
+    const global uchar*  restrict Wp,
+    const global half*   restrict Wsc_T,
+    const global half*   restrict Woff_T,
+    global float*        restrict y,
+    const int M, const int K, const int N,
+    const float out_mult, const float softcap
+) {
+    const int n0 = ((int)get_group_id(0) * 8 + (int)get_sub_group_id()) * 2;
+    const int lane = (int)get_sub_group_local_id();
+    if (n0 >= N) return;
+    const int has1 = (n0 + 1 < N);
+    const int n1 = has1 ? (n0 + 1) : n0;
+
+    const int K2  = K >> 1;
+    const int K32 = K >> 5;             // group count per row (gs=32)
+
+    if (M == 1) {
+        const global uchar* wrow0 = Wp + (size_t)n0 * (size_t)K2;
+        const global uchar* wrow1 = Wp + (size_t)n1 * (size_t)K2;
+
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int b = lane; b < K32; b += 16) {
+            const uint4 wv0 = *(const global uint4*)(wrow0 + ((size_t)b << 4));
+            const uint4 wv1 = *(const global uint4*)(wrow1 + ((size_t)b << 4));
+            const global uint4* xp = (const global uint4*)(x + ((size_t)b << 5));
+            const float8 x0 = mg_unpack_bf16_8(xp[0]);
+            const float8 x1 = mg_unpack_bf16_8(xp[1]);
+            const float8 x2 = mg_unpack_bf16_8(xp[2]);
+            const float8 x3 = mg_unpack_bf16_8(xp[3]);
+            const float sx = mg_sum_f8(x0) + mg_sum_f8(x1) + mg_sum_f8(x2) + mg_sum_f8(x3);
+            const size_t goff = (size_t)b * (size_t)N;
+            {
+                const float sc  = (float)Wsc_T[goff + (size_t)n0];
+                const float off = (float)Woff_T[goff + (size_t)n0];
+                const float dq  = mg_dot_f8_q4u32(x0, wv0.x) + mg_dot_f8_q4u32(x1, wv0.y)
+                              + mg_dot_f8_q4u32(x2, wv0.z) + mg_dot_f8_q4u32(x3, wv0.w);
+                acc0 = fma(fma(off, sx, dq), sc, acc0);
+            }
+            {
+                const float sc  = (float)Wsc_T[goff + (size_t)n1];
+                const float off = (float)Woff_T[goff + (size_t)n1];
+                const float dq  = mg_dot_f8_q4u32(x0, wv1.x) + mg_dot_f8_q4u32(x1, wv1.y)
+                              + mg_dot_f8_q4u32(x2, wv1.z) + mg_dot_f8_q4u32(x3, wv1.w);
+                acc1 = fma(fma(off, sx, dq), sc, acc1);
+            }
+        }
+        const float t0 = sub_group_reduce_add(acc0);
+        const float t1 = sub_group_reduce_add(acc1);
+        if (lane == 0) {
+            y[n0] = mg_softcap(t0, out_mult, softcap);
+            if (has1) y[n1] = mg_softcap(t1, out_mult, softcap);
+        }
+        return;
+    }
+
+    for (int ri = 0; ri < 2; ++ri) {
+        if (ri == 1 && !has1) break;
+        const int n = n0 + ri;
+        const global uchar* wrow = Wp + (size_t)n * (size_t)K2;
+        for (int m0 = 0; m0 < M; m0 += 4) {
+            const int rem = min(4, M - m0);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            const global ushort* x_r0 = x + (size_t)m0 * (size_t)K;
+            const global ushort* x_r1 = (rem > 1) ? (x_r0 + (size_t)K) : x_r0;
+            const global ushort* x_r2 = (rem > 2) ? (x_r0 + (size_t)2 * (size_t)K) : x_r0;
+            const global ushort* x_r3 = (rem > 3) ? (x_r0 + (size_t)3 * (size_t)K) : x_r0;
+            for (int b = lane; b < K32; b += 16) {
+                const size_t gn = (size_t)b * (size_t)N + (size_t)n;
+                const float sc  = (float)Wsc_T[gn];
+                const float off = (float)Woff_T[gn];
+                const uint4 wv = *(const global uint4*)(wrow + ((size_t)b << 4));
+                const size_t xoff = (size_t)b << 5;
+                {
+                    const global uint4* xp = (const global uint4*)(x_r0 + xoff);
+                    const float8 a0 = mg_unpack_bf16_8(xp[0]), a1 = mg_unpack_bf16_8(xp[1]);
+                    const float8 a2 = mg_unpack_bf16_8(xp[2]), a3 = mg_unpack_bf16_8(xp[3]);
+                    acc0 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1) + mg_sum_f8(a2) + mg_sum_f8(a3),
+                                   mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)
+                                   + mg_dot_f8_q4u32(a2, wv.z) + mg_dot_f8_q4u32(a3, wv.w)), sc, acc0);
+                }
+                if (rem > 1) {
+                    const global uint4* xp = (const global uint4*)(x_r1 + xoff);
+                    const float8 a0 = mg_unpack_bf16_8(xp[0]), a1 = mg_unpack_bf16_8(xp[1]);
+                    const float8 a2 = mg_unpack_bf16_8(xp[2]), a3 = mg_unpack_bf16_8(xp[3]);
+                    acc1 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1) + mg_sum_f8(a2) + mg_sum_f8(a3),
+                                   mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)
+                                   + mg_dot_f8_q4u32(a2, wv.z) + mg_dot_f8_q4u32(a3, wv.w)), sc, acc1);
+                }
+                if (rem > 2) {
+                    const global uint4* xp = (const global uint4*)(x_r2 + xoff);
+                    const float8 a0 = mg_unpack_bf16_8(xp[0]), a1 = mg_unpack_bf16_8(xp[1]);
+                    const float8 a2 = mg_unpack_bf16_8(xp[2]), a3 = mg_unpack_bf16_8(xp[3]);
+                    acc2 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1) + mg_sum_f8(a2) + mg_sum_f8(a3),
+                                   mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)
+                                   + mg_dot_f8_q4u32(a2, wv.z) + mg_dot_f8_q4u32(a3, wv.w)), sc, acc2);
+                }
+                if (rem > 3) {
+                    const global uint4* xp = (const global uint4*)(x_r3 + xoff);
+                    const float8 a0 = mg_unpack_bf16_8(xp[0]), a1 = mg_unpack_bf16_8(xp[1]);
+                    const float8 a2 = mg_unpack_bf16_8(xp[2]), a3 = mg_unpack_bf16_8(xp[3]);
+                    acc3 = fma(fma(off, mg_sum_f8(a0) + mg_sum_f8(a1) + mg_sum_f8(a2) + mg_sum_f8(a3),
+                                   mg_dot_f8_q4u32(a0, wv.x) + mg_dot_f8_q4u32(a1, wv.y)
+                                   + mg_dot_f8_q4u32(a2, wv.z) + mg_dot_f8_q4u32(a3, wv.w)), sc, acc3);
                 }
             }
             const float t0 = sub_group_reduce_add(acc0);
@@ -5896,7 +6150,7 @@ kernel void mg_q4_gemm_xmx_bf16(
     const global half*   restrict Wsc_T,
     const global half*   restrict Woff_T,
     global ushort*       restrict C,
-    const int M, const int K, const int N
+    const int M, const int K, const int N, const int gs
 ) {
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
@@ -5906,7 +6160,7 @@ kernel void mg_q4_gemm_xmx_bf16(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
+    const int G    = K / gs;          // group count per row (gs-dynamic; was K >> 8)
     const int K2   = K >> 1;
     const int a_pitch = K * 2;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
@@ -5921,8 +6175,11 @@ kernel void mg_q4_gemm_xmx_bf16(
         const size_t gn  = (size_t)g * (size_t)N + (size_t)wcol;
         const float sc   = (float)Wsc_T[gn];
         const float bias = (float)Woff_T[gn] * sc;
-        for (int s = 0; s < 8; ++s) {
-            const int k0 = (g << 8) + (s << 5);
+        // 8 sub-iterations of 32 K each = 256 K per group for gs=256; for gs<256 the group is
+        // smaller, so iterate gs/32 sub-steps (gs=32 -> 1 step of 32 K). k0 = g*gs + s*32.
+        const int sub = gs >> 5;      // gs/32 (gs=256 -> 8, gs=32 -> 1)
+        for (int s = 0; s < sub; ++s) {
+            const int k0 = g * gs + (s << 5);
             const mg_ushort64 xb = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
                 (long)A, a_pitch - 1, M - 1, a_pitch - 1, (int2)(k0, m0));
             const uint4 wq = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
@@ -5967,7 +6224,7 @@ kernel void mg_q4_gemm_xmx_f32(
     const global half*   restrict Woff_T,
     global float*        restrict C,
     const int M, const int K, const int N,
-    const float out_mult, const float softcap
+    const float out_mult, const float softcap, const int gs
 ) {
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
@@ -5977,7 +6234,7 @@ kernel void mg_q4_gemm_xmx_f32(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
+    const int G    = K / gs;          // group count per row (gs-dynamic; was K >> 8)
     const int K2   = K >> 1;
     const int a_pitch = K * 2;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
@@ -5992,8 +6249,9 @@ kernel void mg_q4_gemm_xmx_f32(
         const size_t gn  = (size_t)g * (size_t)N + (size_t)wcol;
         const float sc   = (float)Wsc_T[gn];
         const float bias = (float)Woff_T[gn] * sc;
-        for (int s = 0; s < 8; ++s) {
-            const int k0 = (g << 8) + (s << 5);
+        const int sub = gs >> 5;      // gs/32 (gs=256 -> 8, gs=32 -> 1)
+        for (int s = 0; s < sub; ++s) {
+            const int k0 = g * gs + (s << 5);
             const mg_ushort64 xb = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
                 (long)A, a_pitch - 1, M - 1, a_pitch - 1, (int2)(k0, m0));
             const uint4 wq = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
