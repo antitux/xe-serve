@@ -412,6 +412,8 @@ EXCLUDED = {
     "test_muse_prefix_gpu": "needs an Intel GPU, matching kernels and a Muse checkpoint for cold and seeded token traces",
     "test_muse_kv_tiles_gpu": "needs an Intel GPU and compiled kernel modules (Muse BF16 KV attention, linear vs ring cache, byte parity)",
     "test_muse_q4_t16_gpu": "needs an Intel GPU and compiled kernel modules (tiled vs row-major Muse INT4 projection kernels, byte parity)",
+    "test_g32_gemv": "needs an Intel GPU and the compiled muse_glimmer_ops_decode128 kernel pack (gs=32 GEMV vs host reference)",
+    "test_g32_xmx": "needs an Intel GPU and the compiled muse_glimmer_ops kernel pack (gs=32 XMX GEMM / f32 GEMV vs host reference)",
     "test_qwen4_hc_grouped_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_i8_m4_gpu": "needs a GPU and the four-row Qwen4 INT8 kernels",
     "test_qwen4_router_m4_gpu": "needs a GPU (four-row fused MoE router)",
