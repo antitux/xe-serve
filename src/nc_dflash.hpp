@@ -109,7 +109,7 @@ class NcDFlash {
             }
         }
         if (!q4_t16) {
-            k_q4mm_xmx = rt.get_kernel(mg, "mg_q4_xmx_m16_i8_bf16");
+            k_q4mm_xmx = rt.get_kernel(mg, "mg_q4_xmx_m16_i8_bf16_g256");
             if (split_mode) k_q4split_xmx = rt.try_get_kernel(mg, "mg_q4_xmx_m16_sk4_i8_bf16");
             if (split_mode == 2) k_q4split8_xmx = rt.try_get_kernel(mg, "mg_q4_xmx_m16_sk8_i8_bf16");
         }
@@ -335,7 +335,7 @@ class NcDFlash {
                 else if (splits == 4)
                     rt.launch(k_q4split_xmx, n / 16, 1, 1, 64, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n, 256);
                 else
-                    rt.launch(k_q4mm_xmx, n / 64, (m + 15) / 16, 1, 64, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n, 256);
+                    rt.launch(k_q4mm_xmx, n / 64, (m + 15) / 16, 1, 64, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n);
             }
             return;
         }

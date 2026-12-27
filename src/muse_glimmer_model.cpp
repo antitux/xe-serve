@@ -949,12 +949,24 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_q4_gemv_f32_g32 = nullptr;   // gs=32 per-lane-group LM-head GEMV
     ze_kernel_handle_t k_q4_gemv_2r_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_gemv_2r_i8_f32 = nullptr;
-    ze_kernel_handle_t k_q4_xmx_m16_i8_bf16 = nullptr;
-    ze_kernel_handle_t k_q4_xmx_m16_i8_f32 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_i8_bf16_g32 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_i8_bf16_g64 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_i8_bf16_g128 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_i8_bf16_g256 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_i8_f32_g32 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_i8_f32_g64 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_i8_f32_g128 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_i8_f32_g256 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m16_sk4_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m16_sk8_i8_bf16 = nullptr;
-    ze_kernel_handle_t k_q4_xmx_m32_i8_bf16 = nullptr;
-    ze_kernel_handle_t k_q4_xmx_m32_i8_f32 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_i8_bf16_g32 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_i8_bf16_g64 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_i8_bf16_g128 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_i8_bf16_g256 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_i8_f32_g32 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_i8_f32_g64 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_i8_f32_g128 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_i8_f32_g256 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m32_sk8_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m32_sk4_i8_f32 = nullptr;
     ze_kernel_handle_t k_q4_strip_dequant_i8 = nullptr;
@@ -1400,12 +1412,24 @@ struct MuseGlimmerModel::Impl {
         k_q4_gemv_f32_g32            = rt->get_kernel(mod128, "mg_q4_gemv_f32_g32");
         k_q4_gemv_2r_i8_bf16         = rt->get_kernel(mod128, "mg_q4_gemv_2r_i8_bf16");
         k_q4_gemv_2r_i8_f32          = rt->get_kernel(mod128, "mg_q4_gemv_2r_i8_f32");
-        k_q4_xmx_m16_i8_bf16         = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_bf16");
-        k_q4_xmx_m16_i8_f32          = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_f32");
+        k_q4_xmx_m16_i8_bf16_g32  = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_bf16_g32");
+        k_q4_xmx_m16_i8_bf16_g64  = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_bf16_g64");
+        k_q4_xmx_m16_i8_bf16_g128 = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_bf16_g128");
+        k_q4_xmx_m16_i8_bf16_g256 = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_bf16_g256");
+        k_q4_xmx_m16_i8_f32_g32  = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_f32_g32");
+        k_q4_xmx_m16_i8_f32_g64  = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_f32_g64");
+        k_q4_xmx_m16_i8_f32_g128 = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_f32_g128");
+        k_q4_xmx_m16_i8_f32_g256 = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_f32_g256");
         k_q4_xmx_m16_sk4_i8_bf16     = rt->get_kernel(mod128, "mg_q4_xmx_m16_sk4_i8_bf16");
         k_q4_xmx_m16_sk8_i8_bf16     = rt->get_kernel(mod128, "mg_q4_xmx_m16_sk8_i8_bf16");
-        k_q4_xmx_m32_i8_bf16         = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_bf16");
-        k_q4_xmx_m32_i8_f32          = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_f32");
+        k_q4_xmx_m32_i8_bf16_g32  = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_bf16_g32");
+        k_q4_xmx_m32_i8_bf16_g64  = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_bf16_g64");
+        k_q4_xmx_m32_i8_bf16_g128 = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_bf16_g128");
+        k_q4_xmx_m32_i8_bf16_g256 = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_bf16_g256");
+        k_q4_xmx_m32_i8_f32_g32  = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_f32_g32");
+        k_q4_xmx_m32_i8_f32_g64  = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_f32_g64");
+        k_q4_xmx_m32_i8_f32_g128 = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_f32_g128");
+        k_q4_xmx_m32_i8_f32_g256 = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_f32_g256");
         k_q4_xmx_m32_sk8_i8_bf16     = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk8_i8_bf16");
         k_q4_xmx_m32_sk4_i8_f32      = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk4_i8_f32");
         k_q4_strip_dequant_i8        = rt->get_kernel(mod128, "mg_q4_strip_dequant_i8");
@@ -1610,8 +1634,9 @@ struct MuseGlimmerModel::Impl {
         constexpr size_t kBounce = size_t(32) << 20;
         void* tmp = nullptr;
         for (MuseLinear* lin : lins) {
+            // t16 kernels bake gs=256 (G = K >> 8); only tile gs=256 linears.
             if (lin->fmt != MuseQuantFormat::FRACTIONAL_Q4 || !lin->w_dev || lin->q4_t16 ||
-                lin->N % 32 != 0 || lin->K % 256 != 0) continue;
+                lin->gs != 256 || lin->N % 32 != 0 || lin->K % 256 != 0) continue;
             const size_t tile_b = (size_t)16 * (size_t)(lin->K / 2);
             const size_t step = kBounce / tile_b; // tiles per bounce
             if (step == 0) continue;
@@ -3411,6 +3436,7 @@ struct MuseGlimmerModel::Impl {
 
     // Exact-QAT i8 XMX path is gs-dynamic: power-of-two gs >= 32 (XMX kernels step
     // 32-K chunks; gs=16 would need chunks_per_group=0) with K % gs == 0.
+    static int mg_ilog2_host(int v) { int r = 0; while ((1 << r) < v) ++r; return r; }
     static bool i8_gs_ok(int gs, int K) {
         return gs >= 32 && (gs & (gs - 1)) == 0 && (K % gs) == 0;
     }
@@ -3430,7 +3456,7 @@ struct MuseGlimmerModel::Impl {
         const size_t strip_budget = std::max(q4_strip_min_bytes, std::min(q4_strip_cap_bytes, avail));
         int strip_n = (int)(strip_budget / (size_t)K);
         strip_n = std::max(128, (strip_n / 128) * 128);
-        const uint32_t gy_dq = (uint32_t)(K / 128);
+        const uint32_t gy_dq = (uint32_t)(K / 256);
         for (int nb = 0; nb < N; nb += strip_n) {
             const int nc = std::min(strip_n, N - nb);
             if (lin.q4_t16) {
@@ -3536,21 +3562,18 @@ struct MuseGlimmerModel::Impl {
                             rt->launch(k_q4_xmx_m16_sk4_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 16), 1, 64, 1, 1,
                                        d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
                         } else {
-                            rt->launch(k_q4_xmx_m16_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
-                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
+                                ze_kernel_handle_t k_m16 = (lin.gs == 32) ? k_q4_xmx_m16_i8_bf16_g32 : (lin.gs == 64) ? k_q4_xmx_m16_i8_bf16_g64 : (lin.gs == 128) ? k_q4_xmx_m16_i8_bf16_g128 : k_q4_xmx_m16_i8_bf16_g256;
+                                rt->launch(k_m16, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
+                                           d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
                         }
                     } else if (M <= xmx_m32_max) {
                         if (!reuse_act_i8) {
                             rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                                        x, d_xi8, d_xsc, d_xgsum, M, K, lin.gs);
                         }
-                        if (use_q4_xmx_splitk() && (K / lin.gs) >= 8) {
-                            rt->launch(k_q4_xmx_m32_sk8_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 32), 1, 128, 1, 1,
-                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
-                        } else {
-                            rt->launch(k_q4_xmx_m32_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
-                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
-                        }
+                            ze_kernel_handle_t k_m32 = (lin.gs == 32) ? k_q4_xmx_m32_i8_bf16_g32 : (lin.gs == 64) ? k_q4_xmx_m32_i8_bf16_g64 : (lin.gs == 128) ? k_q4_xmx_m32_i8_bf16_g128 : k_q4_xmx_m32_i8_bf16_g256;
+                            rt->launch(k_m32, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
                     } else {
                         launch_q4_l2strip_bf16(lin, x, y, M, reuse_act_i8);
                     }
@@ -3608,24 +3631,28 @@ struct MuseGlimmerModel::Impl {
                 // i8 XMX path is gs-dynamic (see launch_linear_bf16); finer gs (16) falls through to bf16-act.
                 const bool i8_path_ok = i8_gs_ok(lm_head.gs, K) && (N % 16) == 0;
                 if (!use_xmx_bf16 && !use_bf16_act && i8_path_ok) {
-                    rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                               x, d_xi8, d_xsc, d_xgsum, M, K, lm_head.gs);
+                    {
+                        rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
+                                   x, d_xi8, d_xsc, d_xgsum, M, K, lm_head.gs);
+                    }
                     if (M == 1) {
                         rt->launch(k_q4_gemv_2r_i8_f32, ceil_div_u32(N, 16), 1, 1, 128, 1, 1,
                                    d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
                                    logits_out, 1, K, N, out_mult, softcap, lm_head.gs);
                     } else if (M <= 16) {
-                        rt->launch(k_q4_xmx_m16_i8_f32, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
-                                   d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
-                                   logits_out, M, K, N, out_mult, softcap, lm_head.gs);
+                            ze_kernel_handle_t k_m16f = (lm_head.gs == 32) ? k_q4_xmx_m16_i8_f32_g32 : (lm_head.gs == 64) ? k_q4_xmx_m16_i8_f32_g64 : (lm_head.gs == 128) ? k_q4_xmx_m16_i8_f32_g128 : k_q4_xmx_m16_i8_f32_g256;
+                            rt->launch(k_m16f, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
+                                       d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
+                                       logits_out, M, K, N, out_mult, softcap);
                     } else if (use_q4_xmx_splitk() && (K / lm_head.gs) >= 4) {
                         rt->launch(k_q4_xmx_m32_sk4_i8_f32, ceil_div_u32(N, 16), ceil_div_u32(M, 32), 1, 64, 1, 1,
                                    d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
                                    logits_out, M, K, N, out_mult, softcap, lm_head.gs);
                     } else {
-                        rt->launch(k_q4_xmx_m32_i8_f32, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
-                                   d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
-                                   logits_out, M, K, N, out_mult, softcap, lm_head.gs);
+                            ze_kernel_handle_t k_m32f = (lm_head.gs == 32) ? k_q4_xmx_m32_i8_f32_g32 : (lm_head.gs == 64) ? k_q4_xmx_m32_i8_f32_g64 : (lm_head.gs == 128) ? k_q4_xmx_m32_i8_f32_g128 : k_q4_xmx_m32_i8_f32_g256;
+                            rt->launch(k_m32f, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
+                                       d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
+                                       logits_out, M, K, N, out_mult, softcap);
                     }
                 } else if (M == 1 || !allow_xmx) {
                     // gs=32 (fine-grained vocab slices) uses the per-lane-group LM-head GEMV; gs=256 uses the legacy one.
@@ -6780,7 +6807,9 @@ struct MuseGlimmerModel::Impl {
                     convolve(df.d_mlp_out, dl.mlp_conv.base_kernel, 1);
                     mlp_res = df.d_conv_tmp;
                 }
+                {
                 rt->launch(k_add_bf16, ceil_div_u32(B * D, 256), 1, 1, 256, 1, 1, df.d_res, mlp_res, B * D);
+                }
             }
 
             // 3. Final draft norm -> mask rows [1 .. k] -> draft LM head (W4 full-vocab or target shard) + selector hidden_projection
