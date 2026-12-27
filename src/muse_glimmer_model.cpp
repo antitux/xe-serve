@@ -1317,7 +1317,7 @@ struct MuseGlimmerModel::Impl {
     void* d_mlp_act = nullptr;     // [max_M, inter_local] BF16
     void* d_xi8 = nullptr;         // [max_M, max(D, inter_local, 5*D_df)] int8
     void* d_xsc = nullptr;         // [max_M] half
-    void* d_xgsum = nullptr;       // [max_K / 256 + 1, max_M] float32 (transposed [G, M])
+    void* d_xgsum = nullptr;       // [max_K / 32 + 1, max_M] float32 (transposed [G, M]); sized for min i8 gs=32
     static constexpr size_t kQ4StripBytes = 20ULL << 20; // up to 20 MiB L2-resident VNNI strip (SKU-capped & dynamically scaled against A_i8)
     size_t q4_l2_target_bytes = 22ULL << 20;
     size_t q4_strip_min_bytes = 12ULL << 20;
@@ -1935,7 +1935,7 @@ struct MuseGlimmerModel::Impl {
         d_mlp_act = rt->alloc_device((size_t)cap * (size_t)I * sizeof(uint16_t));
         d_xi8     = rt->alloc_device(xi8_bytes);
         d_xsc     = rt->alloc_device((size_t)cap * sizeof(uint16_t));
-        d_xgsum   = rt->alloc_device((size_t)cap * (size_t)(max_k / 256 + 1) * sizeof(float));
+        d_xgsum   = rt->alloc_device((size_t)cap * (size_t)(max_k / 32 + 1) * sizeof(float));
         // An EXL3 target with an EXL3 drafter has no INT4 projection.
         if (!d_q4_strip && (cfg.quant_format != MuseQuantFormat::EXL3_MUL1 ||
                             (df.loaded && df.cfg.quant_format != MuseQuantFormat::EXL3_MUL1))) {
@@ -2007,7 +2007,7 @@ struct MuseGlimmerModel::Impl {
             rel(d_mlp_act, old * (size_t)I * sizeof(uint16_t));
             rel(d_xi8,     xi8_bytes(old));
             rel(d_xsc,     old * sizeof(uint16_t));
-            rel(d_xgsum,   old * (size_t)(max_k / 256 + 1) * sizeof(float));
+            rel(d_xgsum,   old * (size_t)(max_k / 32 + 1) * sizeof(float));
             if (exl3_ready && exl3_dp_enabled) {
                 rel(exl3_dp_scratch.sx,   (size_t)(max_k / 128 + 1) * old * sizeof(float));
                 rel(exl3_dp_scratch.xhat, 4ULL * old * sizeof(float));
@@ -3409,6 +3409,12 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
+    // Exact-QAT i8 XMX path is gs-dynamic: power-of-two gs >= 32 (XMX kernels step
+    // 32-K chunks; gs=16 would need chunks_per_group=0) with K % gs == 0.
+    static bool i8_gs_ok(int gs, int K) {
+        return gs >= 32 && (gs & (gs - 1)) == 0 && (K % gs) == 0;
+    }
+
     // L2-Strip Dequant-Once helper for FRACTIONAL_Q4 exact QAT INT8 (367 TOPS, M > xmx_m32_max).
     // muse_q4_strip_columns() picks the strip width that fills whole rounds of work-groups on this GPU.
     void launch_q4_l2strip_bf16(const MuseLinear& lin, void* x, void* y, int M, bool reuse_act) {
@@ -3417,10 +3423,14 @@ struct MuseGlimmerModel::Impl {
         const int N = lin.N;
         if (!reuse_act) {
             rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                       x, d_xi8, d_xsc, d_xgsum, M, K);
+                       x, d_xi8, d_xsc, d_xgsum, M, K, lin.gs);
         }
-        const int strip_n = muse_q4_strip_columns(M, N, K, gpu_xe_cores, q4_strip_cap_bytes);
-        const uint32_t gy_dq = (uint32_t)(K / 256);
+        const size_t a_i8_bytes = (size_t)M * (size_t)K;
+        const size_t avail = (q4_l2_target_bytes > a_i8_bytes) ? (q4_l2_target_bytes - a_i8_bytes) : q4_strip_min_bytes;
+        const size_t strip_budget = std::max(q4_strip_min_bytes, std::min(q4_strip_cap_bytes, avail));
+        int strip_n = (int)(strip_budget / (size_t)K);
+        strip_n = std::max(128, (strip_n / 128) * 128);
+        const uint32_t gy_dq = (uint32_t)(K / 128);
         for (int nb = 0; nb < N; nb += strip_n) {
             const int nc = std::min(strip_n, N - nb);
             if (lin.q4_t16) {
@@ -3432,10 +3442,10 @@ struct MuseGlimmerModel::Impl {
             }
             if (muse_q4_strip_small_groups(M, nc, gpu_xe_cores)) {
                 rt->launch(k_dp_gemm_i8_sm, ceil_div_u32(nc, 128), ceil_div_u32(M, 64), 1, 128, 1, 1,
-                           d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb);
+                           d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb, lin.gs);
             } else {
                 rt->launch(k_dp_gemm_i8, ceil_div_u32(nc, 128), ceil_div_u32(M, 128), 1, 256, 1, 1,
-                           d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb);
+                           d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb, lin.gs);
             }
         }
     }
@@ -3502,45 +3512,44 @@ struct MuseGlimmerModel::Impl {
                                    d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
                     }
                 } else if (!use_xmx_bf16 && !use_bf16_act && (K % 256) == 0 && (N % 16) == 0) {
-                    // The exact-QAT i8 XMX path (act-quant + gemv_2r/xmx_m16/m32 + dp_gemm) bakes the
-                    // WEIGHT group size into the kernels and is only valid for gs=256. For finer gs
-                    // (128/32, e.g. fine-grained MLP slices) fall through to the bf16-act q4 path below, which
-                    // is adapted for arbitrary gs in the gs-dynamic kernel work.
-                    if (lin.gs == 256) {
+                    // The exact-QAT i8 XMX path (act-quant + gemv_2r/xmx_m16/m32 + dp_gemm) is
+                    // gs-dynamic (power-of-two gs >= 32, K % gs == 0). Finer gs (16) falls through
+                    // to the bf16-act q4 path below.
+                    if (i8_gs_ok(lin.gs, K)) {
                     if (M == 1) {
                         if (!reuse_act_i8) {
                             rt->launch(k_act_quant_i8, 1, 1, 1, 256, 1, 1,
-                                       x, d_xi8, d_xsc, d_xgsum, 1, K);
+                                       x, d_xi8, d_xsc, d_xgsum, 1, K, lin.gs);
                         }
                         rt->launch(k_q4_gemv_2r_i8_bf16, ceil_div_u32(N, 16), 1, 1, 128, 1, 1,
-                                   d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, 1, K, N);
+                                   d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, 1, K, N, lin.gs);
                     } else if (M <= 16) {
                         if (!reuse_act_i8) {
                             rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                                       x, d_xi8, d_xsc, d_xgsum, M, K);
+                                       x, d_xi8, d_xsc, d_xgsum, M, K, lin.gs);
                         }
                         const bool use_sk = use_q4_xmx_splitk();
-                        if (use_sk && K >= 6656 && N >= 16384 && (K / 256) >= 8) {
+                        if (use_sk && K >= 6656 && N >= 16384 && (K / lin.gs) >= 8) {
                             rt->launch(k_q4_xmx_m16_sk8_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 16), 1, 128, 1, 1,
-                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
-                        } else if (use_sk && (K / 256) >= 4) {
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
+                        } else if (use_sk && (K / lin.gs) >= 4) {
                             rt->launch(k_q4_xmx_m16_sk4_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 16), 1, 64, 1, 1,
-                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
                         } else {
                             rt->launch(k_q4_xmx_m16_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
-                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
                         }
                     } else if (M <= xmx_m32_max) {
                         if (!reuse_act_i8) {
                             rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                                       x, d_xi8, d_xsc, d_xgsum, M, K);
+                                       x, d_xi8, d_xsc, d_xgsum, M, K, lin.gs);
                         }
-                        if (use_q4_xmx_splitk() && (K / 256) >= 8) {
+                        if (use_q4_xmx_splitk() && (K / lin.gs) >= 8) {
                             rt->launch(k_q4_xmx_m32_sk8_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 32), 1, 128, 1, 1,
-                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
                         } else {
                             rt->launch(k_q4_xmx_m32_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
-                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
                         }
                     } else {
                         launch_q4_l2strip_bf16(lin, x, y, M, reuse_act_i8);
@@ -3596,27 +3605,27 @@ struct MuseGlimmerModel::Impl {
         const int N = lm_head.N;
         rt->ts_project(M, -1, "lm_head", [&] { return lm_head.weight_bytes; }, [&] {
             if (lm_head.fmt == MuseQuantFormat::FRACTIONAL_Q4) {
-                // i8 XMX path is gs=256-only (see launch_linear_bf16); finer gs falls through to bf16-act.
-                const bool i8_path_ok = (lm_head.gs == 256) && (K % 256) == 0 && (N % 16) == 0;
+                // i8 XMX path is gs-dynamic (see launch_linear_bf16); finer gs (16) falls through to bf16-act.
+                const bool i8_path_ok = i8_gs_ok(lm_head.gs, K) && (N % 16) == 0;
                 if (!use_xmx_bf16 && !use_bf16_act && i8_path_ok) {
                     rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                               x, d_xi8, d_xsc, d_xgsum, M, K);
+                               x, d_xi8, d_xsc, d_xgsum, M, K, lm_head.gs);
                     if (M == 1) {
                         rt->launch(k_q4_gemv_2r_i8_f32, ceil_div_u32(N, 16), 1, 1, 128, 1, 1,
                                    d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
-                                   logits_out, 1, K, N, out_mult, softcap);
+                                   logits_out, 1, K, N, out_mult, softcap, lm_head.gs);
                     } else if (M <= 16) {
                         rt->launch(k_q4_xmx_m16_i8_f32, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
                                    d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
-                                   logits_out, M, K, N, out_mult, softcap);
-                    } else if (use_q4_xmx_splitk() && (K / 256) >= 4) {
+                                   logits_out, M, K, N, out_mult, softcap, lm_head.gs);
+                    } else if (use_q4_xmx_splitk() && (K / lm_head.gs) >= 4) {
                         rt->launch(k_q4_xmx_m32_sk4_i8_f32, ceil_div_u32(N, 16), ceil_div_u32(M, 32), 1, 64, 1, 1,
                                    d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
-                                   logits_out, M, K, N, out_mult, softcap);
+                                   logits_out, M, K, N, out_mult, softcap, lm_head.gs);
                     } else {
                         rt->launch(k_q4_xmx_m32_i8_f32, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
                                    d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
-                                   logits_out, M, K, N, out_mult, softcap);
+                                   logits_out, M, K, N, out_mult, softcap, lm_head.gs);
                     }
                 } else if (M == 1 || !allow_xmx) {
                     // gs=32 (fine-grained vocab slices) uses the per-lane-group LM-head GEMV; gs=256 uses the legacy one.
@@ -4751,7 +4760,7 @@ struct MuseGlimmerModel::Impl {
                 exl3_qkvg_rot_ready = false;
                 if (!did_quad_qkvg) {
                     const bool share_qkvg = (lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
-                                            !use_bf16_act && lw.q_proj.gs == 256 && (D % 256) == 0;
+                                            !use_bf16_act && i8_gs_ok(lw.q_proj.gs, D);
                     const bool try_qg_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
                                              lw.q_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
                                              lw.gate_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
@@ -4769,7 +4778,7 @@ struct MuseGlimmerModel::Impl {
                     }
                     if (share_qkvg && !h_i8_valid) {
                         rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                                   d_h, d_xi8, d_xsc, d_xgsum, M, D);
+                                   d_h, d_xi8, d_xsc, d_xgsum, M, D, lw.q_proj.gs);
                     }
                     if (!did_qg_pair) {
                         launch_linear_bf16(lw.q_proj,    d_h, d_q,    M, l, "q_proj",    share_qkvg, target_allow_xmx);
@@ -5231,10 +5240,10 @@ struct MuseGlimmerModel::Impl {
                 }
             }
             // 4. Sigmoid output gate + o_proj + optional TP2 AllReduce + sandwich norm (fused on TP=2 P2P!)
-            const bool next_mlp_i8 = !use_xmx_bf16 && !use_bf16_act && (D % 256) == 0 && (inter_local % 16) == 0 &&
-                (lw.fused_mlp_gu ? (lw.mlp_gu.fmt == MuseQuantFormat::FRACTIONAL_Q4 && lw.mlp_gu.gs == 256)
-                                 : (lw.mlp_gate.fmt == MuseQuantFormat::FRACTIONAL_Q4 && lw.mlp_gate.gs == 256 &&
-                                    lw.mlp_up.fmt == MuseQuantFormat::FRACTIONAL_Q4 && lw.mlp_up.gs == 256));
+            const bool next_mlp_i8 = !use_xmx_bf16 && !use_bf16_act && (inter_local % 16) == 0 &&
+                (lw.fused_mlp_gu ? (lw.mlp_gu.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(lw.mlp_gu.gs, D))
+                                 : (lw.mlp_gate.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(lw.mlp_gate.gs, D) &&
+                                    lw.mlp_up.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(lw.mlp_up.gs, D)));
             const bool can_fuse_mlp_dp_actq2 = target_allow_xmx && (M > 16) && !lw.fused_mlp_gu && (lw.lora_scale == 0.0f) &&
                                                (D <= 8192) && ((D % 128) == 0) && (D >= 512) &&
                                                can_exl3_dp_i8_part(lw.mlp_gate, M, D, l) &&
@@ -5387,10 +5396,10 @@ struct MuseGlimmerModel::Impl {
             // 6. SwiGLU MLP: load-time fused [mlp_gate | mlp_up] + fused split-SwiGLU+act_quant -> mlp_down (0-ULP ndiff=0!)
             int mlp_ar_rc = 0;
             const bool has_next_layer = (idx + 1 < layers.size());
-            const bool next_qkv_i8 = has_next_layer && !use_xmx_bf16 && !use_bf16_act && (D % 256) == 0 &&
+            const bool next_qkv_i8 = has_next_layer && !use_xmx_bf16 && !use_bf16_act &&
                 (layers[idx + 1].fused_qkvg
-                     ? (layers[idx + 1].qkvg_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4 && layers[idx + 1].qkvg_proj.gs == 256 && (layers[idx + 1].qkvg_proj.N % 16) == 0)
-                     : (layers[idx + 1].q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4 && layers[idx + 1].q_proj.gs == 256 && (layers[idx + 1].q_proj.N % 16) == 0));
+                     ? (layers[idx + 1].qkvg_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(layers[idx + 1].qkvg_proj.gs, D) && (layers[idx + 1].qkvg_proj.N % 16) == 0)
+                     : (layers[idx + 1].q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(layers[idx + 1].q_proj.gs, D) && (layers[idx + 1].q_proj.N % 16) == 0));
             const bool can_fuse_qkvg_dp_actq4 = has_next_layer && target_allow_xmx && (M > 16) &&
                                                 !layers[idx + 1].fused_qkvg && (layers[idx + 1].lora_scale == 0.0f) &&
                                                 (D <= 8192) && ((D % 128) == 0) && (D >= 512) &&
@@ -5412,15 +5421,14 @@ struct MuseGlimmerModel::Impl {
                 }
                 h_i8_valid = false;
                 const bool down_q4_i8 = !use_xmx_bf16 && !use_bf16_act &&
-                                        lw.mlp_down.gs == 256 &&
                                         lw.mlp_down.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
-                                        (inter_local % 256) == 0 && (D % 16) == 0 &&
+                                        i8_gs_ok(lw.mlp_down.gs, inter_local) && (D % 16) == 0 &&
                                         !(lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)].active());
                 if (down_q4_i8) {
                     rt->launch((k_silu_mul_split_quant_i8_slm && M <= 16 && inter_local <= 20480)
                                    ? k_silu_mul_split_quant_i8_slm : k_silu_mul_split_quant_i8,
                                (uint32_t)M, 1, 1, 256, 1, 1,
-                               d_mlp_g, d_xi8, d_xsc, d_xgsum, M, inter_local);
+                               d_mlp_g, d_xi8, d_xsc, d_xgsum, M, inter_local, lw.mlp_down.gs);
                     launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", true, target_allow_xmx);
                 } else {
                     rt->launch(k_silu_mul_split, ceil_div_u32(inter_local, 2048), (uint32_t)M, 1, 256, 1, 1,
@@ -5506,7 +5514,7 @@ struct MuseGlimmerModel::Impl {
                     if (!did_gu_pair) {
                         if (next_mlp_i8 && !h_i8_valid) {
                             rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                                       d_h, d_xi8, d_xsc, d_xgsum, M, D);
+                                       d_h, d_xi8, d_xsc, d_xgsum, M, D, lw.mlp_gate.gs);
                         }
                         launch_linear_bf16(lw.mlp_gate, d_h, d_mlp_g, M, l, "mlp_gate", next_mlp_i8, target_allow_xmx);
                         launch_linear_bf16(lw.mlp_up,   d_h, d_mlp_u, M, l, "mlp_up",   next_mlp_i8, target_allow_xmx);
@@ -6309,10 +6317,10 @@ struct MuseGlimmerModel::Impl {
                    df.d_ctx_fc, df.hidden_norm, df.d_ctx_h, n_rows, D, df.cfg.rms_norm_eps, 0);
 
         const bool use_i8 = (df.cfg.quant_format == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
-                            !use_bf16_act && df.cfg.weight_group_size == 256 && (D % 256) == 0;
+                            !use_bf16_act && i8_gs_ok(df.cfg.weight_group_size, D);
         if (use_i8) {
             rt->launch(k_act_quant_i8, (uint32_t)n_rows, 1, 1, 256, 1, 1,
-                       df.d_ctx_h, d_xi8, d_xsc, d_xgsum, n_rows, D);
+                       df.d_ctx_h, d_xi8, d_xsc, d_xgsum, n_rows, D, df.cfg.weight_group_size);
         }
 
         for (int l = 0; l < df.cfg.num_hidden_layers; ++l) {

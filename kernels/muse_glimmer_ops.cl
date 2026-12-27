@@ -88,6 +88,16 @@ inline uint2 mg_q4_u32_to_i8x8(uint u) {
     return (uint2)(a0, a1);
 }
 
+// Unpack a uint4 of packed q4 words -> int8 B-operand for DPAS (same order as
+// the inline unpacks in the XMX kernels).
+inline int8 mg_q4_u32_to_i8x8_2(uint4 wq) {
+    const uint2 p0 = mg_q4_u32_to_i8x8(wq.x);
+    const uint2 p1 = mg_q4_u32_to_i8x8(wq.y);
+    const uint2 p2 = mg_q4_u32_to_i8x8(wq.z);
+    const uint2 p3 = mg_q4_u32_to_i8x8(wq.w);
+    return as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+}
+
 inline float8 mg_load_half8_bounded(const global half* p, int n) {
     if (n >= 8) return convert_float8(vload8(0, p));
     return (float8)(
@@ -519,7 +529,7 @@ kernel void mg_post_norm_add_pre_norm_quant_i8_bf16(
     global char*         restrict x_i8,
     global half*         restrict x_sc,
     global float*        restrict x_gsum_T,
-    const int M, const int D, const float post_eps, const float pre_eps
+    const int M, const int D, const float post_eps, const float pre_eps, const int gs
 ) {
     const int m = (int)get_group_id(0);
     if (m >= M) return;
@@ -532,7 +542,7 @@ kernel void mg_post_norm_add_pre_norm_quant_i8_bf16(
     global char*         dr = x_i8     + (size_t)m * (size_t)D;
 
     const int n8 = D >> 3;
-    const int G  = D >> 8;
+    const int G  = D / gs;   // gs-dynamic (was D >> 8)
     global uint4*       rv  = (global uint4*)rr;
     const global uint4* sv  = (const global uint4*)sr;
     const global uint4* pwv = (const global uint4*)post_w;
@@ -621,25 +631,43 @@ kernel void mg_post_norm_add_pre_norm_quant_i8_bf16(
     const float sc_f   = sg_res[2];
     const float inv_sc = 1.0f / sc_f;
 
-    // Pass 4: L1-hot per-256-group symmetric INT8 quantization + transposed x_gsum_T[G, M]
-    for (int g = sg; g < G; g += 16) {
-        const size_t k_off = ((size_t)g << 8) + ((size_t)lane << 4);
-        const global uint4* xp = (const global uint4*)(nr + k_off);
-        int lsum = 0;
-        uint4 qpk;
-        {
-            const float8 a0 = mg_unpack_bf16_8(xp[0]);
-            qpk.x = mg_quant4_pack(a0.s0, a0.s1, a0.s2, a0.s3, inv_sc, &lsum);
-            qpk.y = mg_quant4_pack(a0.s4, a0.s5, a0.s6, a0.s7, inv_sc, &lsum);
+    // Pass 4: per-group symmetric INT8 quantization + transposed x_gsum_T[G, M]
+    if (gs == 256) {
+        // gs=256: each SG handles 1 complete 256-element group (16 lanes x 16 elems)
+        for (int g = sg; g < G; g += 16) {
+            const size_t k_off = ((size_t)g << 8) + ((size_t)lane << 4);
+            const global uint4* xp = (const global uint4*)(nr + k_off);
+            int lsum = 0;
+            uint4 qpk;
+            {
+                const float8 a0 = mg_unpack_bf16_8(xp[0]);
+                qpk.x = mg_quant4_pack(a0.s0, a0.s1, a0.s2, a0.s3, inv_sc, &lsum);
+                qpk.y = mg_quant4_pack(a0.s4, a0.s5, a0.s6, a0.s7, inv_sc, &lsum);
+            }
+            {
+                const float8 a1 = mg_unpack_bf16_8(xp[1]);
+                qpk.z = mg_quant4_pack(a1.s0, a1.s1, a1.s2, a1.s3, inv_sc, &lsum);
+                qpk.w = mg_quant4_pack(a1.s4, a1.s5, a1.s6, a1.s7, inv_sc, &lsum);
+            }
+            *(global uint4*)(dr + k_off) = qpk;
+            const int gsum = sub_group_reduce_add(lsum);
+            if (lane == 0) x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)gsum * sc_f;
         }
-        {
-            const float8 a1 = mg_unpack_bf16_8(xp[1]);
-            qpk.z = mg_quant4_pack(a1.s0, a1.s1, a1.s2, a1.s3, inv_sc, &lsum);
-            qpk.w = mg_quant4_pack(a1.s4, a1.s5, a1.s6, a1.s7, inv_sc, &lsum);
+    } else {
+        // gs<256: one lane = one group (gs/8 uint4 chunks of 8 elems); gsum is lane-local.
+        const int chunks = gs >> 3;
+        for (int g = tid; g < G; g += 256) {
+            const size_t k_off = (size_t)g * (size_t)gs;
+            int lsum = 0;
+            for (int c = 0; c < chunks; ++c) {
+                const float8 a = mg_unpack_bf16_8(((const global uint4*)(nr + k_off))[c]);
+                uint2 qpk;
+                qpk.x = mg_quant4_pack(a.s0, a.s1, a.s2, a.s3, inv_sc, &lsum);
+                qpk.y = mg_quant4_pack(a.s4, a.s5, a.s6, a.s7, inv_sc, &lsum);
+                ((global uint2*)(dr + k_off + ((size_t)c << 3)))[0] = qpk;
+            }
+            x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)lsum * sc_f;
         }
-        *(global uint4*)(dr + k_off) = qpk;
-        const int gsum = sub_group_reduce_add(lsum);
-        if (lane == 0) x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)gsum * sc_f;
     }
 }
 
@@ -1244,7 +1272,7 @@ kernel void mg_silu_mul_split_quant_i8_bf16(
     global char*         restrict x_i8,
     global half*         restrict x_sc,
     global float*        restrict x_gsum_T,
-    const int M, const int inter
+    const int M, const int inter, const int gs
 ) {
     const int m = (int)get_group_id(0);
     if (m >= M) return;
@@ -1252,7 +1280,7 @@ kernel void mg_silu_mul_split_quant_i8_bf16(
     const int sg   = tid >> 4;
     const int lane = tid & 15;
     const int n8   = inter >> 3;
-    const int G    = inter >> 8;
+    const int G    = inter / gs;   // gs-dynamic (was inter >> 8)
 
     const global ushort* gate_r = gu + (size_t)m * (size_t)(2 * inter);
     const global ushort* up_r   = gate_r + (size_t)inter;
@@ -1286,26 +1314,44 @@ kernel void mg_silu_mul_split_quant_i8_bf16(
     const float sc_f   = sg_max[0];
     const float inv_sc = 1.0f / sc_f;
 
-    // Pass 2: per-256-group symmetric INT8 quant + transposed x_gsum_T[G, M]
-    for (int g = sg; g < G; g += 16) {
-        const size_t k_off = ((size_t)g << 8) + ((size_t)lane << 4);
-        const global uint4* gp = (const global uint4*)(gate_r + k_off);
-        const global uint4* up = (const global uint4*)(up_r   + k_off);
-        int lsum = 0;
-        uint4 qpk;
-        {
-            const float8 a0 = mg_silu_mul_bfr8(gp[0], up[0]);
-            qpk.x = mg_quant4_pack(a0.s0, a0.s1, a0.s2, a0.s3, inv_sc, &lsum);
-            qpk.y = mg_quant4_pack(a0.s4, a0.s5, a0.s6, a0.s7, inv_sc, &lsum);
+    if (gs == 256) {
+        // Pass 2 (gs=256): per-256-group symmetric INT8 quant + transposed x_gsum_T[G, M]
+        for (int g = sg; g < G; g += 16) {
+            const size_t k_off = ((size_t)g << 8) + ((size_t)lane << 4);
+            const global uint4* gp = (const global uint4*)(gate_r + k_off);
+            const global uint4* up = (const global uint4*)(up_r   + k_off);
+            int lsum = 0;
+            uint4 qpk;
+            {
+                const float8 a0 = mg_silu_mul_bfr8(gp[0], up[0]);
+                qpk.x = mg_quant4_pack(a0.s0, a0.s1, a0.s2, a0.s3, inv_sc, &lsum);
+                qpk.y = mg_quant4_pack(a0.s4, a0.s5, a0.s6, a0.s7, inv_sc, &lsum);
+            }
+            {
+                const float8 a1 = mg_silu_mul_bfr8(gp[1], up[1]);
+                qpk.z = mg_quant4_pack(a1.s0, a1.s1, a1.s2, a1.s3, inv_sc, &lsum);
+                qpk.w = mg_quant4_pack(a1.s4, a1.s5, a1.s6, a1.s7, inv_sc, &lsum);
+            }
+            *(global uint4*)(dr + k_off) = qpk;
+            const int gsum = sub_group_reduce_add(lsum);
+            if (lane == 0) x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)gsum * sc_f;
         }
-        {
-            const float8 a1 = mg_silu_mul_bfr8(gp[1], up[1]);
-            qpk.z = mg_quant4_pack(a1.s0, a1.s1, a1.s2, a1.s3, inv_sc, &lsum);
-            qpk.w = mg_quant4_pack(a1.s4, a1.s5, a1.s6, a1.s7, inv_sc, &lsum);
+    } else {
+        // Pass 2 (gs<256): one lane = one group; gsum is lane-local.
+        const int chunks = gs >> 3;
+        for (int g = tid; g < G; g += 256) {
+            const size_t k_off = (size_t)g * (size_t)gs;
+            int lsum = 0;
+            for (int c = 0; c < chunks; ++c) {
+                const float8 a = mg_silu_mul_bfr8(((const global uint4*)(gate_r + k_off))[c],
+                                                  ((const global uint4*)(up_r   + k_off))[c]);
+                uint2 qpk;
+                qpk.x = mg_quant4_pack(a.s0, a.s1, a.s2, a.s3, inv_sc, &lsum);
+                qpk.y = mg_quant4_pack(a.s4, a.s5, a.s6, a.s7, inv_sc, &lsum);
+                ((global uint2*)(dr + k_off + ((size_t)c << 3)))[0] = qpk;
+            }
+            x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)lsum * sc_f;
         }
-        *(global uint4*)(dr + k_off) = qpk;
-        const int gsum = sub_group_reduce_add(lsum);
-        if (lane == 0) x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)gsum * sc_f;
     }
 }
 
@@ -1323,7 +1369,7 @@ kernel void mg_silu_mul_split_quant_i8_slm_bf16(
     global char*         restrict x_i8,
     global half*         restrict x_sc,
     global float*        restrict x_gsum_T,
-    const int M, const int inter
+    const int M, const int inter, const int gs
 ) {
     const int m = (int)get_group_id(0);
     if (m >= M) return;
@@ -1331,7 +1377,7 @@ kernel void mg_silu_mul_split_quant_i8_slm_bf16(
     const int sg   = tid >> 4;
     const int lane = tid & 15;
     const int n8   = inter >> 3;
-    const int G    = inter >> 8;
+    const int G    = inter / gs;   // gs-dynamic (was inter >> 8)
 
     const global ushort* gate_r = gu + (size_t)m * (size_t)(2 * inter);
     const global ushort* up_r   = gate_r + (size_t)inter;
@@ -1367,25 +1413,42 @@ kernel void mg_silu_mul_split_quant_i8_slm_bf16(
     const float sc_f   = sg_max[0];
     const float inv_sc = 1.0f / sc_f;
 
-    // Pass 2: per-256-group symmetric INT8 quant + transposed x_gsum_T[G, M]
-    for (int g = sg; g < G; g += 16) {
-        const size_t k_off = ((size_t)g << 8) + ((size_t)lane << 4);
-        const int sidx = (int)(k_off >> 3);
-        int lsum = 0;
-        uint4 qpk;
-        {
-            const float8 a0 = mg_unpack_bf16_8(sm_act[sidx]);
-            qpk.x = mg_quant4_pack(a0.s0, a0.s1, a0.s2, a0.s3, inv_sc, &lsum);
-            qpk.y = mg_quant4_pack(a0.s4, a0.s5, a0.s6, a0.s7, inv_sc, &lsum);
+    if (gs == 256) {
+        // Pass 2 (gs=256): per-256-group symmetric INT8 quant + transposed x_gsum_T[G, M]
+        for (int g = sg; g < G; g += 16) {
+            const size_t k_off = ((size_t)g << 8) + ((size_t)lane << 4);
+            const int sidx = (int)(k_off >> 3);
+            int lsum = 0;
+            uint4 qpk;
+            {
+                const float8 a0 = mg_unpack_bf16_8(sm_act[sidx]);
+                qpk.x = mg_quant4_pack(a0.s0, a0.s1, a0.s2, a0.s3, inv_sc, &lsum);
+                qpk.y = mg_quant4_pack(a0.s4, a0.s5, a0.s6, a0.s7, inv_sc, &lsum);
+            }
+            {
+                const float8 a1 = mg_unpack_bf16_8(sm_act[sidx + 1]);
+                qpk.z = mg_quant4_pack(a1.s0, a1.s1, a1.s2, a1.s3, inv_sc, &lsum);
+                qpk.w = mg_quant4_pack(a1.s4, a1.s5, a1.s6, a1.s7, inv_sc, &lsum);
+            }
+            *(global uint4*)(dr + k_off) = qpk;
+            const int gsum = sub_group_reduce_add(lsum);
+            if (lane == 0) x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)gsum * sc_f;
         }
-        {
-            const float8 a1 = mg_unpack_bf16_8(sm_act[sidx + 1]);
-            qpk.z = mg_quant4_pack(a1.s0, a1.s1, a1.s2, a1.s3, inv_sc, &lsum);
-            qpk.w = mg_quant4_pack(a1.s4, a1.s5, a1.s6, a1.s7, inv_sc, &lsum);
+    } else {
+        // Pass 2 (gs<256): one lane = one group; gsum is lane-local.
+        const int chunks = gs >> 3;
+        for (int g = tid; g < G; g += 256) {
+            const size_t k_off = (size_t)g * (size_t)gs;
+            int lsum = 0;
+            for (int c = 0; c < chunks; ++c) {
+                const float8 a = mg_unpack_bf16_8(sm_act[(int)(k_off >> 3) + c]);
+                uint2 qpk;
+                qpk.x = mg_quant4_pack(a.s0, a.s1, a.s2, a.s3, inv_sc, &lsum);
+                qpk.y = mg_quant4_pack(a.s4, a.s5, a.s6, a.s7, inv_sc, &lsum);
+                ((global uint2*)(dr + k_off + ((size_t)c << 3)))[0] = qpk;
+            }
+            x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)lsum * sc_f;
         }
-        *(global uint4*)(dr + k_off) = qpk;
-        const int gsum = sub_group_reduce_add(lsum);
-        if (lane == 0) x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)gsum * sc_f;
     }
 }
 
@@ -2905,7 +2968,9 @@ kernel void mg_nvfp4_gemv_f32(
 //   Pass 2: each SG owns 1 exact 256-element group (16 elems/lane -> 0 barriers, 256B coalesced writes!).
 // ============================================================================================================
 
-// 17. Vectorized dynamic per-token INT8 quant + transposed per-256-group x_gsum_T[G, M] = sum(q_i8) * scale.
+// 17. Vectorized dynamic per-token INT8 quant + transposed per-group x_gsum_T[G, M] = sum(q_i8) * scale.
+//     gs-dynamic: gs=256 keeps the SG-per-group path (16 lanes x 16 elems); gs<256 uses lane-per-group
+//     (each lane owns one group of gs elements, gsum is lane-local, no reduction).
 // Grid: (M, 1, 1), Local: (256, 1, 1)
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(MG_SG)))
@@ -2914,14 +2979,14 @@ kernel void mg_act_quant_i8(
     global char*         restrict x_i8,
     global half*         restrict x_sc,
     global float*        restrict x_gsum_T,
-    const int M, const int K
+    const int M, const int K, const int gs
 ) {
     const int m = (int)get_group_id(0);
     if (m >= M) return;
     const int tid  = (int)get_local_id(0);
     const int sg   = tid >> 4;
     const int lane = tid & 15;
-    const int G    = K >> 8;
+    const int G    = K / gs;
 
     const global ushort* xr = x    + (size_t)m * (size_t)K;
     global char*         dr = x_i8 + (size_t)m * (size_t)K;
@@ -2952,21 +3017,38 @@ kernel void mg_act_quant_i8(
     const float sc_f   = sg_max[0];
     const float inv_sc = 1.0f / sc_f;
 
-    // Pass 2: each SG handles 1 complete 256-element group (16 lanes x 16 elems = 256 -> 0 barriers!)
-    for (int g = sg; g < G; g += 16) {
-        const size_t k_off = ((size_t)g << 8) + ((size_t)lane << 4);
-        const global uint4* xp = (const global uint4*)(xr + k_off);
-        const float8 a0 = mg_unpack_bf16_8(xp[0]);
-        const float8 a1 = mg_unpack_bf16_8(xp[1]);
-        int lsum = 0;
-        uint4 qpk;
-        qpk.x = mg_quant4_pack(a0.s0, a0.s1, a0.s2, a0.s3, inv_sc, &lsum);
-        qpk.y = mg_quant4_pack(a0.s4, a0.s5, a0.s6, a0.s7, inv_sc, &lsum);
-        qpk.z = mg_quant4_pack(a1.s0, a1.s1, a1.s2, a1.s3, inv_sc, &lsum);
-        qpk.w = mg_quant4_pack(a1.s4, a1.s5, a1.s6, a1.s7, inv_sc, &lsum);
-        *(global uint4*)(dr + k_off) = qpk;
-        const int gsum = sub_group_reduce_add(lsum);
-        if (lane == 0) x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)gsum * sc_f;
+    if (gs == 256) {
+        // Pass 2 (gs=256): each SG handles 1 complete 256-element group (16 lanes x 16 elems = 256 -> 0 barriers!)
+        for (int g = sg; g < G; g += 16) {
+            const size_t k_off = ((size_t)g << 8) + ((size_t)lane << 4);
+            const global uint4* xp = (const global uint4*)(xr + k_off);
+            const float8 a0 = mg_unpack_bf16_8(xp[0]);
+            const float8 a1 = mg_unpack_bf16_8(xp[1]);
+            int lsum = 0;
+            uint4 qpk;
+            qpk.x = mg_quant4_pack(a0.s0, a0.s1, a0.s2, a0.s3, inv_sc, &lsum);
+            qpk.y = mg_quant4_pack(a0.s4, a0.s5, a0.s6, a0.s7, inv_sc, &lsum);
+            qpk.z = mg_quant4_pack(a1.s0, a1.s1, a1.s2, a1.s3, inv_sc, &lsum);
+            qpk.w = mg_quant4_pack(a1.s4, a1.s5, a1.s6, a1.s7, inv_sc, &lsum);
+            *(global uint4*)(dr + k_off) = qpk;
+            const int gsum = sub_group_reduce_add(lsum);
+            if (lane == 0) x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)gsum * sc_f;
+        }
+    } else {
+        // Pass 2 (gs<256): one lane = one group. gs/8 uint4 chunks of 8 elems; gsum is lane-local.
+        const int chunks = gs >> 3;   // gs=32 -> 4, gs=128 -> 16
+        for (int g = tid; g < G; g += 256) {
+            const size_t k_off = (size_t)g * (size_t)gs;
+            int lsum = 0;
+            for (int c = 0; c < chunks; ++c) {
+                const float8 a = mg_unpack_bf16_8(((const global uint4*)(xr + k_off))[c]);
+                uint2 qpk;
+                qpk.x = mg_quant4_pack(a.s0, a.s1, a.s2, a.s3, inv_sc, &lsum);
+                qpk.y = mg_quant4_pack(a.s4, a.s5, a.s6, a.s7, inv_sc, &lsum);
+                ((global uint2*)(dr + k_off + ((size_t)c << 3)))[0] = qpk;
+            }
+            x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)lsum * sc_f;
+        }
     }
 }
 
@@ -4213,7 +4295,7 @@ kernel void mg_q4_gemv_2r_i8_bf16(
     const global half*  restrict Wsc_T,
     const global half*  restrict Woff_T,
     global ushort*      restrict y,
-    const int M, const int K, const int N
+    const int M, const int K, const int N, const int gs
 ) {
     const int n0   = ((int)get_group_id(0) * 8 + (int)get_sub_group_id()) * 2;
     const int lane = (int)get_sub_group_local_id();
@@ -4221,7 +4303,7 @@ kernel void mg_q4_gemv_2r_i8_bf16(
     const int has1 = (n0 + 1 < N);
     const int n1   = has1 ? (n0 + 1) : n0;
 
-    const int G  = K >> 8;
+    const int G  = K / gs;   // gs-dynamic (was K >> 8)
     const int K2 = K >> 1;
     const global uchar* wrow0 = Wp + (size_t)n0 * (size_t)K2;
     const global uchar* wrow1 = Wp + (size_t)n1 * (size_t)K2;
@@ -4231,21 +4313,46 @@ kernel void mg_q4_gemv_2r_i8_bf16(
         const global char* arow = A_i8 + (size_t)m * (size_t)K;
         float acc0 = 0.0f, acc1 = 0.0f;
 
-        for (int g = 0; g < G; ++g) {
-            const size_t woff = ((size_t)g << 7) + ((size_t)lane << 3);
-            const uint2 wv0 = *(const global uint2*)(wrow0 + woff);
-            const uint2 wv1 = *(const global uint2*)(wrow1 + woff);
-            const uint4 av  = *(const global uint4*)(arow + ((size_t)g << 8) + ((size_t)lane << 4));
-            const size_t goff_n = (size_t)g * (size_t)N;
-            const float gs      = A_gsum_T[(size_t)g * (size_t)M + (size_t)m];
-            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)n0];
-            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)n0];
-            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)n1];
-            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)n1];
-            const int dot0  = sub_group_reduce_add(mg_dp4a_q4_i8x16(av, wv0));
-            const int dot1  = sub_group_reduce_add(mg_dp4a_q4_i8x16(av, wv1));
-            acc0 = fma((float)dot0 * sc_w0, sa, fma(gs, sc_off0, acc0));
-            acc1 = fma((float)dot1 * sc_w1, sa, fma(gs, sc_off1, acc1));
+        if (gs == 256) {
+            for (int g = 0; g < G; ++g) {
+                const size_t woff = ((size_t)g << 7) + ((size_t)lane << 3);
+                const uint2 wv0 = *(const global uint2*)(wrow0 + woff);
+                const uint2 wv1 = *(const global uint2*)(wrow1 + woff);
+                const uint4 av  = *(const global uint4*)(arow + ((size_t)g << 8) + ((size_t)lane << 4));
+                const size_t goff_n = (size_t)g * (size_t)N;
+                const float gs_     = A_gsum_T[(size_t)g * (size_t)M + (size_t)m];
+                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)n0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)n0];
+                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)n1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)n1];
+                const int dot0  = sub_group_reduce_add(mg_dp4a_q4_i8x16(av, wv0));
+                const int dot1  = sub_group_reduce_add(mg_dp4a_q4_i8x16(av, wv1));
+                acc0 = fma((float)dot0 * sc_w0, sa, fma(gs_, sc_off0, acc0));
+                acc1 = fma((float)dot1 * sc_w1, sa, fma(gs_, sc_off1, acc1));
+            }
+        } else {
+            // gs<256: one lane = one group. gs/16 uint4 activations, gs/16 uint4 weights.
+            const int nwt = gs >> 4;   // gs=32 -> 2
+            for (int g = lane; g < G; g += 16) {
+                const size_t k_off = (size_t)g * (size_t)gs;
+                const size_t woff  = k_off >> 1;
+                const size_t goff_n = (size_t)g * (size_t)N;
+                const float gs_     = A_gsum_T[(size_t)g * (size_t)M + (size_t)m];
+                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)n0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)n0];
+                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)n1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)n1];
+                int dot0 = 0, dot1 = 0;
+                for (int c = 0; c < nwt; ++c) {
+                    const uint4 av = *(const global uint4*)(arow + k_off + ((size_t)c << 4));
+                    const uint2 wv0 = *(const global uint2*)(wrow0 + woff + ((size_t)c << 3));
+                    const uint2 wv1 = *(const global uint2*)(wrow1 + woff + ((size_t)c << 3));
+                    dot0 += mg_dp4a_q4_i8x16(av, wv0);
+                    dot1 += mg_dp4a_q4_i8x16(av, wv1);
+                }
+                acc0 = fma((float)dot0 * sc_w0, sa, fma(gs_, sc_off0, acc0));
+                acc1 = fma((float)dot1 * sc_w1, sa, fma(gs_, sc_off1, acc1));
+            }
         }
         if (lane == 0) {
             global ushort* yrow = y + (size_t)m * (size_t)N;
@@ -4269,7 +4376,7 @@ kernel void mg_q4_gemv_2r_i8_f32(
     const global half*  restrict Woff_T,
     global float*       restrict y,
     const int M, const int K, const int N,
-    const float out_mult, const float softcap
+    const float out_mult, const float softcap, const int gs
 ) {
     const int n0   = ((int)get_group_id(0) * 8 + (int)get_sub_group_id()) * 2;
     const int lane = (int)get_sub_group_local_id();
@@ -4277,7 +4384,7 @@ kernel void mg_q4_gemv_2r_i8_f32(
     const int has1 = (n0 + 1 < N);
     const int n1   = has1 ? (n0 + 1) : n0;
 
-    const int G  = K >> 8;
+    const int G  = K / gs;   // gs-dynamic (was K >> 8)
     const int K2 = K >> 1;
     const global uchar* wrow0 = Wp + (size_t)n0 * (size_t)K2;
     const global uchar* wrow1 = Wp + (size_t)n1 * (size_t)K2;
@@ -4287,21 +4394,46 @@ kernel void mg_q4_gemv_2r_i8_f32(
         const global char* arow = A_i8 + (size_t)m * (size_t)K;
         float acc0 = 0.0f, acc1 = 0.0f;
 
-        for (int g = 0; g < G; ++g) {
-            const size_t woff = ((size_t)g << 7) + ((size_t)lane << 3);
-            const uint2 wv0 = *(const global uint2*)(wrow0 + woff);
-            const uint2 wv1 = *(const global uint2*)(wrow1 + woff);
-            const uint4 av  = *(const global uint4*)(arow + ((size_t)g << 8) + ((size_t)lane << 4));
-            const size_t goff_n = (size_t)g * (size_t)N;
-            const float gs      = A_gsum_T[(size_t)g * (size_t)M + (size_t)m];
-            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)n0];
-            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)n0];
-            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)n1];
-            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)n1];
-            const int dot0  = sub_group_reduce_add(mg_dp4a_q4_i8x16(av, wv0));
-            const int dot1  = sub_group_reduce_add(mg_dp4a_q4_i8x16(av, wv1));
-            acc0 = fma((float)dot0 * sc_w0, sa, fma(gs, sc_off0, acc0));
-            acc1 = fma((float)dot1 * sc_w1, sa, fma(gs, sc_off1, acc1));
+        if (gs == 256) {
+            for (int g = 0; g < G; ++g) {
+                const size_t woff = ((size_t)g << 7) + ((size_t)lane << 3);
+                const uint2 wv0 = *(const global uint2*)(wrow0 + woff);
+                const uint2 wv1 = *(const global uint2*)(wrow1 + woff);
+                const uint4 av  = *(const global uint4*)(arow + ((size_t)g << 8) + ((size_t)lane << 4));
+                const size_t goff_n = (size_t)g * (size_t)N;
+                const float gs_     = A_gsum_T[(size_t)g * (size_t)M + (size_t)m];
+                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)n0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)n0];
+                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)n1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)n1];
+                const int dot0  = sub_group_reduce_add(mg_dp4a_q4_i8x16(av, wv0));
+                const int dot1  = sub_group_reduce_add(mg_dp4a_q4_i8x16(av, wv1));
+                acc0 = fma((float)dot0 * sc_w0, sa, fma(gs_, sc_off0, acc0));
+                acc1 = fma((float)dot1 * sc_w1, sa, fma(gs_, sc_off1, acc1));
+            }
+        } else {
+            // gs<256: one lane = one group. gs/16 uint4 activations, gs/16 uint4 weights.
+            const int nwt = gs >> 4;   // gs=32 -> 2
+            for (int g = lane; g < G; g += 16) {
+                const size_t k_off = (size_t)g * (size_t)gs;
+                const size_t woff  = k_off >> 1;
+                const size_t goff_n = (size_t)g * (size_t)N;
+                const float gs_     = A_gsum_T[(size_t)g * (size_t)M + (size_t)m];
+                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)n0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)n0];
+                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)n1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)n1];
+                int dot0 = 0, dot1 = 0;
+                for (int c = 0; c < nwt; ++c) {
+                    const uint4 av = *(const global uint4*)(arow + k_off + ((size_t)c << 4));
+                    const uint2 wv0 = *(const global uint2*)(wrow0 + woff + ((size_t)c << 3));
+                    const uint2 wv1 = *(const global uint2*)(wrow1 + woff + ((size_t)c << 3));
+                    dot0 += mg_dp4a_q4_i8x16(av, wv0);
+                    dot1 += mg_dp4a_q4_i8x16(av, wv1);
+                }
+                acc0 = fma((float)dot0 * sc_w0, sa, fma(gs_, sc_off0, acc0));
+                acc1 = fma((float)dot1 * sc_w1, sa, fma(gs_, sc_off1, acc1));
+            }
         }
         if (lane == 0) {
             global float* yrow = y + (size_t)m * (size_t)N;
@@ -4324,7 +4456,7 @@ kernel void mg_q4_xmx_m16_i8_bf16(
     const global half*  restrict Wsc_T,
     const global half*  restrict Woff_T,
     global ushort*      restrict C,
-    const int M, const int K, const int N
+    const int M, const int K, const int N, const int gs
 ) {
     const int sg   = (int)get_sub_group_id();       // 0..3
     const int lane = (int)get_sub_group_local_id(); // 0..15
@@ -4334,7 +4466,6 @@ kernel void mg_q4_xmx_m16_i8_bf16(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
     const int K2   = K >> 1;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
 
@@ -4343,55 +4474,76 @@ kernel void mg_q4_xmx_m16_i8_bf16(
     const float8 sa1  = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
     float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f);
 
-    for (int g = 0; g < G; ++g) {
-        int8 c0 = (int8)(0), c1 = (int8)(0);
-        #pragma unroll 4
-        for (int s = 0; s < 4; ++s) {
-            const int k0 = (g << 8) + (s << 6);
-            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-            const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-            short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
-            {
-                ushort ab[16];
-                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
-                a00 = as_short8(vload8(0, &ab[0]));
-                a01 = as_short8(vload8(0, &ab[8]));
-            }
-            if (has_m1) {
-                ushort ab[16];
-                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
-                a10 = as_short8(vload8(0, &ab[0]));
-                a11 = as_short8(vload8(0, &ab[8]));
-            }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
-                const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
-                const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
-                const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
-                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
-            }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x);
-                const uint2 p1 = mg_q4_u32_to_i8x8(wq1.y);
-                const uint2 p2 = mg_q4_u32_to_i8x8(wq1.z);
-                const uint2 p3 = mg_q4_u32_to_i8x8(wq1.w);
-                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
-            }
-        }
-        const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
-        const float sc_w   = (float)Wsc_T[gn];
-        const float sc_off = sc_w * (float)Woff_T[gn];
+    // 64-K blocks: one 2d_block_read + two k32 MADs (chunks kb, kb+1).
+    // Rescale between the two MADs when a group boundary falls between chunks;
+    // gs=256 -> boundary every 8 chunks (identical to the original per-group loop).
+    const int chunks_per_group = gs >> 5;
+    const int kb_tot = K >> 5;
+    int8 c0 = (int8)(0), c1 = (int8)(0);
+    for (int kb = 0; kb < kb_tot; kb += 2) {
+        const int k0 = kb << 5;
+        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
+        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
         {
-            const float8 gs0 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0, M - rm0);
-            f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
+            a00 = as_short8(vload8(0, &ab[0]));
+            a01 = as_short8(vload8(0, &ab[8]));
         }
         if (has_m1) {
-            const float8 gs1 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)(rm0 + 8), M - (rm0 + 8));
-            f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
+            a10 = as_short8(vload8(0, &ab[0]));
+            a11 = as_short8(vload8(0, &ab[8]));
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
+            const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
+            const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
+            const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
+            const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
+        }
+        if (((kb + 1) % chunks_per_group) == 0) {
+            const int g = kb / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            {
+                const float8 gs0 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0, M - rm0);
+                f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
+            }
+            if (has_m1) {
+                const float8 gs1 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)(rm0 + 8), M - (rm0 + 8));
+                f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
+            }
+            c0 = (int8)(0); c1 = (int8)(0);
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x);
+            const uint2 p1 = mg_q4_u32_to_i8x8(wq1.y);
+            const uint2 p2 = mg_q4_u32_to_i8x8(wq1.z);
+            const uint2 p3 = mg_q4_u32_to_i8x8(wq1.w);
+            const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
+        }
+        if (((kb + 2) % chunks_per_group) == 0) {
+            const int g = (kb + 1) / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            {
+                const float8 gs0 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0, M - rm0);
+                f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
+            }
+            if (has_m1) {
+                const float8 gs1 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)(rm0 + 8), M - (rm0 + 8));
+                f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
+            }
+            c0 = (int8)(0); c1 = (int8)(0);
         }
     }
 
@@ -4680,7 +4832,7 @@ kernel void mg_q4_xmx_m16_i8_f32(
     const global half*  restrict Woff_T,
     global float*       restrict C,
     const int M, const int K, const int N,
-    const float out_mult, const float softcap
+    const float out_mult, const float softcap, const int gs
 ) {
     const int sg   = (int)get_sub_group_id();       // 0..3
     const int lane = (int)get_sub_group_local_id(); // 0..15
@@ -4690,7 +4842,6 @@ kernel void mg_q4_xmx_m16_i8_f32(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
     const int K2   = K >> 1;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
 
@@ -4699,55 +4850,76 @@ kernel void mg_q4_xmx_m16_i8_f32(
     const float8 sa1  = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
     float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f);
 
-    for (int g = 0; g < G; ++g) {
-        int8 c0 = (int8)(0), c1 = (int8)(0);
-        #pragma unroll 1
-        for (int s = 0; s < 4; ++s) {
-            const int k0 = (g << 8) + (s << 6);
-            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-            const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-            short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
-            {
-                ushort ab[16];
-                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
-                a00 = as_short8(vload8(0, &ab[0]));
-                a01 = as_short8(vload8(0, &ab[8]));
-            }
-            if (has_m1) {
-                ushort ab[16];
-                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
-                a10 = as_short8(vload8(0, &ab[0]));
-                a11 = as_short8(vload8(0, &ab[8]));
-            }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
-                const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
-                const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
-                const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
-                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
-            }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x);
-                const uint2 p1 = mg_q4_u32_to_i8x8(wq1.y);
-                const uint2 p2 = mg_q4_u32_to_i8x8(wq1.z);
-                const uint2 p3 = mg_q4_u32_to_i8x8(wq1.w);
-                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
-            }
-        }
-        const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
-        const float sc_w   = (float)Wsc_T[gn];
-        const float sc_off = sc_w * (float)Woff_T[gn];
+    // 64-K blocks: one 2d_block_read + two k32 MADs (chunks kb, kb+1).
+    // Rescale between the two MADs when a group boundary falls between chunks;
+    // gs=256 -> boundary every 8 chunks (identical to the original per-group loop).
+    const int chunks_per_group = gs >> 5;
+    const int kb_tot = K >> 5;
+    int8 c0 = (int8)(0), c1 = (int8)(0);
+    for (int kb = 0; kb < kb_tot; kb += 2) {
+        const int k0 = kb << 5;
+        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
+        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
         {
-            const float8 gs0 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0, M - rm0);
-            f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
+            a00 = as_short8(vload8(0, &ab[0]));
+            a01 = as_short8(vload8(0, &ab[8]));
         }
         if (has_m1) {
-            const float8 gs1 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)(rm0 + 8), M - (rm0 + 8));
-            f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
+            a10 = as_short8(vload8(0, &ab[0]));
+            a11 = as_short8(vload8(0, &ab[8]));
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
+            const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
+            const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
+            const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
+            const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
+        }
+        if (((kb + 1) % chunks_per_group) == 0) {
+            const int g = kb / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            {
+                const float8 gs0 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0, M - rm0);
+                f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
+            }
+            if (has_m1) {
+                const float8 gs1 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)(rm0 + 8), M - (rm0 + 8));
+                f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
+            }
+            c0 = (int8)(0); c1 = (int8)(0);
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x);
+            const uint2 p1 = mg_q4_u32_to_i8x8(wq1.y);
+            const uint2 p2 = mg_q4_u32_to_i8x8(wq1.z);
+            const uint2 p3 = mg_q4_u32_to_i8x8(wq1.w);
+            const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
+        }
+        if (((kb + 2) % chunks_per_group) == 0) {
+            const int g = (kb + 1) / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            {
+                const float8 gs0 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0, M - rm0);
+                f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
+            }
+            if (has_m1) {
+                const float8 gs1 = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)(rm0 + 8), M - (rm0 + 8));
+                f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
+            }
+            c0 = (int8)(0); c1 = (int8)(0);
         }
     }
 
@@ -4776,7 +4948,7 @@ kernel void mg_q4_strip_dequant_i8(
     const int nt_tot = n_cnt >> 4;
     if (nt >= nt_tot) return;
 
-    const int G      = K >> 8;
+    const int G      = K >> 7;   // 128-K halves (gs-independent: dequant applies no scale)
     const int K2     = K >> 1;
     const int kb_tot = K >> 5;
     const int n0     = n_begin + nt * 16;
@@ -4788,39 +4960,36 @@ kernel void mg_q4_strip_dequant_i8(
     global uint* wt = Wq_strip + (long)nt * (long)kb_tot * 128L;
     local uint s_T[4][4][8][17];
 
-    for (int g = (int)get_group_id(1); g < G; g += g_step) {
+    for (int h = (int)get_group_id(1); h < G; h += g_step) {
+        const size_t ku = ((size_t)h << 4) + (size_t)lane;
         #pragma unroll 1
-        for (int half_g = 0; half_g < 2; ++half_g) {
-            const size_t ku = ((size_t)g << 5) + ((size_t)half_g << 4) + (size_t)lane;
-            #pragma unroll 1
-            for (int r = 0; r < 16; r += 4) {
-                const uint w0 = ((const global uint*)(Wp + (size_t)(n0 + r + 0) * (size_t)K2))[ku];
-                const uint w1 = ((const global uint*)(Wp + (size_t)(n0 + r + 1) * (size_t)K2))[ku];
-                const uint w2 = ((const global uint*)(Wp + (size_t)(n0 + r + 2) * (size_t)K2))[ku];
-                const uint w3 = ((const global uint*)(Wp + (size_t)(n0 + r + 3) * (size_t)K2))[ku];
-                const uint2 p0 = mg_q4_u32_to_i8x8(w0);
-                const uint2 p1 = mg_q4_u32_to_i8x8(w1);
-                const uint2 p2 = mg_q4_u32_to_i8x8(w2);
-                const uint2 p3 = mg_q4_u32_to_i8x8(w3);
-                s_T[sg][st_kh][st_d0][r + 0] = p0.x; s_T[sg][st_kh][st_d1][r + 0] = p0.y;
-                s_T[sg][st_kh][st_d0][r + 1] = p1.x; s_T[sg][st_kh][st_d1][r + 1] = p1.y;
-                s_T[sg][st_kh][st_d0][r + 2] = p2.x; s_T[sg][st_kh][st_d1][r + 2] = p2.y;
-                s_T[sg][st_kh][st_d0][r + 3] = p3.x; s_T[sg][st_kh][st_d1][r + 3] = p3.y;
-            }
-            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-            const int kb_base = (g << 3) + (half_g << 2);
-            #pragma unroll
-            for (int kh = 0; kh < 4; ++kh) {
-                const uint8 ov = (uint8)(
-                    s_T[sg][kh][0][lane], s_T[sg][kh][1][lane],
-                    s_T[sg][kh][2][lane], s_T[sg][kh][3][lane],
-                    s_T[sg][kh][4][lane], s_T[sg][kh][5][lane],
-                    s_T[sg][kh][6][lane], s_T[sg][kh][7][lane]
-                );
-                intel_sub_group_block_write8(wt + (long)(kb_base + kh) * 128L, ov);
-            }
-            if (half_g == 0 || g + g_step < G) sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        for (int r = 0; r < 16; r += 4) {
+            const uint w0 = ((const global uint*)(Wp + (size_t)(n0 + r + 0) * (size_t)K2))[ku];
+            const uint w1 = ((const global uint*)(Wp + (size_t)(n0 + r + 1) * (size_t)K2))[ku];
+            const uint w2 = ((const global uint*)(Wp + (size_t)(n0 + r + 2) * (size_t)K2))[ku];
+            const uint w3 = ((const global uint*)(Wp + (size_t)(n0 + r + 3) * (size_t)K2))[ku];
+            const uint2 p0 = mg_q4_u32_to_i8x8(w0);
+            const uint2 p1 = mg_q4_u32_to_i8x8(w1);
+            const uint2 p2 = mg_q4_u32_to_i8x8(w2);
+            const uint2 p3 = mg_q4_u32_to_i8x8(w3);
+            s_T[sg][st_kh][st_d0][r + 0] = p0.x; s_T[sg][st_kh][st_d1][r + 0] = p0.y;
+            s_T[sg][st_kh][st_d0][r + 1] = p1.x; s_T[sg][st_kh][st_d1][r + 1] = p1.y;
+            s_T[sg][st_kh][st_d0][r + 2] = p2.x; s_T[sg][st_kh][st_d1][r + 2] = p2.y;
+            s_T[sg][st_kh][st_d0][r + 3] = p3.x; s_T[sg][st_kh][st_d1][r + 3] = p3.y;
         }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        const int kb_base = h << 2;
+        #pragma unroll
+        for (int kh = 0; kh < 4; ++kh) {
+            const uint8 ov = (uint8)(
+                s_T[sg][kh][0][lane], s_T[sg][kh][1][lane],
+                s_T[sg][kh][2][lane], s_T[sg][kh][3][lane],
+                s_T[sg][kh][4][lane], s_T[sg][kh][5][lane],
+                s_T[sg][kh][6][lane], s_T[sg][kh][7][lane]
+            );
+            intel_sub_group_block_write8(wt + (long)(kb_base + kh) * 128L, ov);
+        }
+        if (h + g_step < G) sub_group_barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
 
@@ -5902,7 +6071,7 @@ kernel void mg_q4_xmx_m32_i8_bf16(
     const global half*  restrict Wsc_T,
     const global half*  restrict Woff_T,
     global ushort*      restrict C,
-    const int M, const int K, const int N
+    const int M, const int K, const int N, const int gs
 ) {
     const int sg   = (int)get_sub_group_id();       // 0..3
     const int lane = (int)get_sub_group_local_id(); // 0..15
@@ -5912,68 +6081,119 @@ kernel void mg_q4_xmx_m32_i8_bf16(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
     const int K2   = K >> 1;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
 
     const bool has_m1 = (rm0 + 8  < M);
     const bool has_m2 = (rm0 + 16 < M);
     const bool has_m3 = (rm0 + 24 < M);
+    const float8 sa0 = mg_load_half8_bounded(A_sc + rm0, M - rm0);
+    const float8 sa1 = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
+    const float8 sa2 = has_m2 ? mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16)) : (float8)(0.0f);
+    const float8 sa3 = has_m3 ? mg_load_half8_bounded(A_sc + rm0 + 24, M - (rm0 + 24)) : (float8)(0.0f);
     float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0;
 
-    for (int g = 0; g < G; ++g) {
-        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0;
-        #pragma unroll 1
-        for (int s = 0; s < 4; ++s) {
-            const int k0 = (g << 8) + (s << 6);
-            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-            const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
-                (long)A_i8, K - 1, M - 1, K - 1, (int2)(k0 >> 1, rm0));
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
-                const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
-                const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
-                const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
-                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b0, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b0, c1);
-                if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b0, c2);
-                if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b0, c3);
-            }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x);
-                const uint2 p1 = mg_q4_u32_to_i8x8(wq1.y);
-                const uint2 p2 = mg_q4_u32_to_i8x8(wq1.z);
-                const uint2 p3 = mg_q4_u32_to_i8x8(wq1.w);
-                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b1, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b1, c1);
-                if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b1, c2);
-                if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b1, c3);
-            }
+    // 64-K blocks: four 8-row 2d_block_reads + two k32 MADs (chunks kb, kb+1).
+    // Rescale between the two MADs when a group boundary falls between chunks;
+    // gs=256 -> boundary every 8 chunks (identical to the original per-group loop).
+    const int chunks_per_group = gs >> 5;
+    const int kb_tot = K >> 5;
+    int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0;
+    for (int kb = 0; kb < kb_tot; kb += 2) {
+        const int k0 = kb << 5;
+        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
+        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
+        short8 a20 = (short8)(0), a21 = (short8)(0), a30 = (short8)(0), a31 = (short8)(0);
+        {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
+            a00 = as_short8(vload8(0, &ab[0]));
+            a01 = as_short8(vload8(0, &ab[8]));
         }
-        const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
-        const float sc_w   = (float)Wsc_T[gn];
-        const float sc_off = sc_w * (float)Woff_T[gn];
-        const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
-        const float8 sa0 = mg_load_half8_bounded(A_sc + rm0, M - rm0);
-        const float8 gs0 = mg_load_f8_bounded(gsg, M - rm0);
-        f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
         if (has_m1) {
-            const float8 sa1 = mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8));
-            const float8 gs1 = mg_load_f8_bounded(gsg + 8, M - (rm0 + 8));
-            f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
+            a10 = as_short8(vload8(0, &ab[0]));
+            a11 = as_short8(vload8(0, &ab[8]));
         }
         if (has_m2) {
-            const float8 sa2 = mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16));
-            const float8 gs2 = mg_load_f8_bounded(gsg + 16, M - (rm0 + 16));
-            f2 = fma(convert_float8(c2) * sc_w, sa2, fma(gs2, (float8)(sc_off), f2));
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 16), ab);
+            a20 = as_short8(vload8(0, &ab[0]));
+            a21 = as_short8(vload8(0, &ab[8]));
         }
         if (has_m3) {
-            const float8 sa3 = mg_load_half8_bounded(A_sc + rm0 + 24, M - (rm0 + 24));
-            const float8 gs3 = mg_load_f8_bounded(gsg + 24, M - (rm0 + 24));
-            f3 = fma(convert_float8(c3) * sc_w, sa3, fma(gs3, (float8)(sc_off), f3));
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 24), ab);
+            a30 = as_short8(vload8(0, &ab[0]));
+            a31 = as_short8(vload8(0, &ab[8]));
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
+            const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
+            const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
+            const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
+            const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
+            if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(a20, b0, c2);
+            if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(a30, b0, c3);
+        }
+        if (((kb + 1) % chunks_per_group) == 0) {
+            const int g = kb / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
+            const float8 gs0 = mg_load_f8_bounded(gsg, M - rm0);
+            f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
+            if (has_m1) {
+                const float8 gs1 = mg_load_f8_bounded(gsg + 8, M - (rm0 + 8));
+                f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
+            }
+            if (has_m2) {
+                const float8 gs2 = mg_load_f8_bounded(gsg + 16, M - (rm0 + 16));
+                f2 = fma(convert_float8(c2) * sc_w, sa2, fma(gs2, (float8)(sc_off), f2));
+            }
+            if (has_m3) {
+                const float8 gs3 = mg_load_f8_bounded(gsg + 24, M - (rm0 + 24));
+                f3 = fma(convert_float8(c3) * sc_w, sa3, fma(gs3, (float8)(sc_off), f3));
+            }
+            c0 = (int8)(0); c1 = c0; c2 = c0; c3 = c0;
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x);
+            const uint2 p1 = mg_q4_u32_to_i8x8(wq1.y);
+            const uint2 p2 = mg_q4_u32_to_i8x8(wq1.z);
+            const uint2 p3 = mg_q4_u32_to_i8x8(wq1.w);
+            const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
+            if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(a21, b1, c2);
+            if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(a31, b1, c3);
+        }
+        if (((kb + 2) % chunks_per_group) == 0) {
+            const int g = (kb + 1) / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
+            const float8 gs0 = mg_load_f8_bounded(gsg, M - rm0);
+            f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
+            if (has_m1) {
+                const float8 gs1 = mg_load_f8_bounded(gsg + 8, M - (rm0 + 8));
+                f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
+            }
+            if (has_m2) {
+                const float8 gs2 = mg_load_f8_bounded(gsg + 16, M - (rm0 + 16));
+                f2 = fma(convert_float8(c2) * sc_w, sa2, fma(gs2, (float8)(sc_off), f2));
+            }
+            if (has_m3) {
+                const float8 gs3 = mg_load_f8_bounded(gsg + 24, M - (rm0 + 24));
+                f3 = fma(convert_float8(c3) * sc_w, sa3, fma(gs3, (float8)(sc_off), f3));
+            }
+            c0 = (int8)(0); c1 = c0; c2 = c0; c3 = c0;
         }
     }
 
@@ -6000,7 +6220,7 @@ kernel void mg_q4_xmx_m32_i8_f32(
     const global half*  restrict Woff_T,
     global float*       restrict C,
     const int M, const int K, const int N,
-    const float out_mult, const float softcap
+    const float out_mult, const float softcap, const int gs
 ) {
     const int sg   = (int)get_sub_group_id();       // 0..3
     const int lane = (int)get_sub_group_local_id(); // 0..15
@@ -6010,78 +6230,75 @@ kernel void mg_q4_xmx_m32_i8_f32(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
     const int K2   = K >> 1;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
 
     const bool has_m1 = (rm0 + 8  < M);
     const bool has_m2 = (rm0 + 16 < M);
     const bool has_m3 = (rm0 + 24 < M);
-    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0;
+    const float8 sa[4] = {
+        mg_load_half8_bounded(A_sc + rm0, M - rm0),
+        has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f),
+        has_m2 ? mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16)) : (float8)(0.0f),
+        has_m3 ? mg_load_half8_bounded(A_sc + rm0 + 24, M - (rm0 + 24)) : (float8)(0.0f)
+    };
+    float8 f[4] = { (float8)(0.0f), (float8)(0.0f), (float8)(0.0f), (float8)(0.0f) };
 
-    for (int g = 0; g < G; ++g) {
-        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0;
-        #pragma unroll 1
-        for (int s = 0; s < 4; ++s) {
-            const int k0 = (g << 8) + (s << 6);
-            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-            const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
-                (long)A_i8, K - 1, M - 1, K - 1, (int2)(k0 >> 1, rm0));
+    // 64-K blocks: two k32 MADs (chunks kb, kb+1), one row-group at a time so
+    // only one 2d_block_read (both halves) is live across the rescale.
+    // Rescale between the two MADs when a group boundary falls between chunks;
+    // gs=256 -> boundary every 8 chunks (identical to the original per-group loop).
+    const int chunks_per_group = gs >> 5;
+    const int kb_tot = K >> 5;
+    int8 c[4] = { (int8)(0), (int8)(0), (int8)(0), (int8)(0) };
+    for (int kb = 0; kb < kb_tot; kb += 2) {
+        const int k0 = kb << 5;
+        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
+        const int8 b0 = mg_q4_u32_to_i8x8_2(wq0);
+        const int8 b1 = mg_q4_u32_to_i8x8_2(wq1);
+        const bool bnd1 = ((kb + 1) % chunks_per_group) == 0;
+        const bool bnd2 = ((kb + 2) % chunks_per_group) == 0;
+        const int g1 = kb / chunks_per_group;
+        const int g2 = (kb + 1) / chunks_per_group;
+        const size_t gn1 = (size_t)g1 * (size_t)N + (size_t)wcol;
+        const size_t gn2 = (size_t)g2 * (size_t)N + (size_t)wcol;
+        const float sc_w1  = bnd1 ? (float)Wsc_T[gn1] : 0.0f;
+        const float sc_off1 = bnd1 ? sc_w1 * (float)Woff_T[gn1] : 0.0f;
+        const float sc_w2  = bnd2 ? (float)Wsc_T[gn2] : 0.0f;
+        const float sc_off2 = bnd2 ? sc_w2 * (float)Woff_T[gn2] : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if ((r == 1 && !has_m1) || (r == 2 && !has_m2) || (r == 3 && !has_m3)) continue;
+            short8 a0, a1;
             {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
-                const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
-                const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
-                const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
-                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b0, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b0, c1);
-                if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b0, c2);
-                if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b0, c3);
+                ushort ab[16];
+                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8 * r), ab);
+                a0 = as_short8(vload8(0, &ab[0]));
+                a1 = as_short8(vload8(0, &ab[8]));
             }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x);
-                const uint2 p1 = mg_q4_u32_to_i8x8(wq1.y);
-                const uint2 p2 = mg_q4_u32_to_i8x8(wq1.z);
-                const uint2 p3 = mg_q4_u32_to_i8x8(wq1.w);
-                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b1, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b1, c1);
-                if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b1, c2);
-                if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b1, c3);
+            c[r] = intel_sub_group_i8_i8_matrix_mad_k32(a0, b0, c[r]);
+            if (bnd1) {
+                const float8 gs = mg_load_f8_bounded(A_gsum_T + (size_t)g1 * (size_t)M + (size_t)(rm0 + 8 * r), M - (rm0 + 8 * r));
+                f[r] = fma(convert_float8(c[r]) * sc_w1, sa[r], fma(gs, (float8)(sc_off1), f[r]));
+                c[r] = (int8)(0);
             }
-        }
-        const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
-        const float sc_w   = (float)Wsc_T[gn];
-        const float sc_off = sc_w * (float)Woff_T[gn];
-        const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
-        const float8 sa0 = mg_load_half8_bounded(A_sc + rm0, M - rm0);
-        const float8 gs0 = mg_load_f8_bounded(gsg, M - rm0);
-        f0 = fma(convert_float8(c0) * sc_w, sa0, fma(gs0, (float8)(sc_off), f0));
-        if (has_m1) {
-            const float8 sa1 = mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8));
-            const float8 gs1 = mg_load_f8_bounded(gsg + 8, M - (rm0 + 8));
-            f1 = fma(convert_float8(c1) * sc_w, sa1, fma(gs1, (float8)(sc_off), f1));
-        }
-        if (has_m2) {
-            const float8 sa2 = mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16));
-            const float8 gs2 = mg_load_f8_bounded(gsg + 16, M - (rm0 + 16));
-            f2 = fma(convert_float8(c2) * sc_w, sa2, fma(gs2, (float8)(sc_off), f2));
-        }
-        if (has_m3) {
-            const float8 sa3 = mg_load_half8_bounded(A_sc + rm0 + 24, M - (rm0 + 24));
-            const float8 gs3 = mg_load_f8_bounded(gsg + 24, M - (rm0 + 24));
-            f3 = fma(convert_float8(c3) * sc_w, sa3, fma(gs3, (float8)(sc_off), f3));
+            c[r] = intel_sub_group_i8_i8_matrix_mad_k32(a1, b1, c[r]);
+            if (bnd2) {
+                const float8 gs = mg_load_f8_bounded(A_gsum_T + (size_t)g2 * (size_t)M + (size_t)(rm0 + 8 * r), M - (rm0 + 8 * r));
+                f[r] = fma(convert_float8(c[r]) * sc_w2, sa[r], fma(gs, (float8)(sc_off2), f[r]));
+                c[r] = (int8)(0);
+            }
         }
     }
 
     if (col < N) {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            if (rm0 + r < M)      C[(size_t)(rm0 + r)      * (size_t)N + (size_t)col] = mg_softcap(f0[r], out_mult, softcap);
-            if (rm0 + 8 + r < M)  C[(size_t)(rm0 + 8 + r)  * (size_t)N + (size_t)col] = mg_softcap(f1[r], out_mult, softcap);
-            if (rm0 + 16 + r < M) C[(size_t)(rm0 + 16 + r) * (size_t)N + (size_t)col] = mg_softcap(f2[r], out_mult, softcap);
-            if (rm0 + 24 + r < M) C[(size_t)(rm0 + 24 + r) * (size_t)N + (size_t)col] = mg_softcap(f3[r], out_mult, softcap);
+            if (rm0 + r < M)      C[(size_t)(rm0 + r)      * (size_t)N + (size_t)col] = mg_softcap(f[0][r], out_mult, softcap);
+            if (rm0 + 8 + r < M)  C[(size_t)(rm0 + 8 + r)  * (size_t)N + (size_t)col] = mg_softcap(f[1][r], out_mult, softcap);
+            if (rm0 + 16 + r < M) C[(size_t)(rm0 + 16 + r) * (size_t)N + (size_t)col] = mg_softcap(f[2][r], out_mult, softcap);
+            if (rm0 + 24 + r < M) C[(size_t)(rm0 + 24 + r) * (size_t)N + (size_t)col] = mg_softcap(f[3][r], out_mult, softcap);
         }
     }
 }
@@ -6103,7 +6320,7 @@ kernel void mg_q4_xmx_m16_sk4_i8_bf16(
     const global half*  restrict Wsc_T,
     const global half*  restrict Woff_T,
     global ushort*      restrict C,
-    const int M, const int K, const int N
+    const int M, const int K, const int N, const int gs
 ) {
     local float s_acc[3][2][8][16];
     const int sg   = (int)get_sub_group_id();
@@ -6114,7 +6331,6 @@ kernel void mg_q4_xmx_m16_sk4_i8_bf16(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
     const int K2   = K >> 1;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
     const bool has_m1 = (rm0 + 8 < M);
@@ -6122,46 +6338,62 @@ kernel void mg_q4_xmx_m16_sk4_i8_bf16(
     const float8 sa1 = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
     float8 f0 = (float8)(0.0f), f1 = f0;
 
-    const int g_chunk = (G + 3) >> 2;
-    const int g0 = sg * g_chunk;
-    const int g1 = min(G, g0 + g_chunk);
-    for (int g = g0; g < g1; ++g) {
-        int8 c0 = (int8)(0), c1 = c0;
-        #pragma unroll 1
-        for (int s = 0; s < 4; ++s) {
-            const int k0 = (g << 8) + (s << 6);
-            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-            const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-            short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
-            {
-                ushort ab[16];
-                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
-                a00 = as_short8(vload8(0, &ab[0])); a01 = as_short8(vload8(0, &ab[8]));
-            }
-            if (has_m1) {
-                ushort ab[16];
-                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
-                a10 = as_short8(vload8(0, &ab[0])); a11 = as_short8(vload8(0, &ab[8]));
-            }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x), p1 = mg_q4_u32_to_i8x8(wq0.y), p2 = mg_q4_u32_to_i8x8(wq0.z), p3 = mg_q4_u32_to_i8x8(wq0.w);
-                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
-            }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x), p1 = mg_q4_u32_to_i8x8(wq1.y), p2 = mg_q4_u32_to_i8x8(wq1.z), p3 = mg_q4_u32_to_i8x8(wq1.w);
-                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
-            }
+    // Split-K over 64-K blocks (chunks kb, kb+1); rescale between the two MADs
+    // when a group boundary falls between chunks. gs=256 -> boundary every 8 chunks.
+    const int chunks_per_group = gs >> 5;
+    const int nblocks = (K >> 5) >> 1;
+    const int b_chunk = (nblocks + 3) >> 2;
+    const int b0 = sg * b_chunk;
+    const int b1 = min(nblocks, b0 + b_chunk);
+    int8 c0 = (int8)(0), c1 = c0;
+    for (int b = b0; b < b1; ++b) {
+        const int kb = b << 1;
+        const int k0 = kb << 5;
+        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
+        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
+        {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
+            a00 = as_short8(vload8(0, &ab[0])); a01 = as_short8(vload8(0, &ab[8]));
         }
-        const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
-        const float sc_w   = (float)Wsc_T[gn];
-        const float sc_off = sc_w * (float)Woff_T[gn];
-        const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
-        f0 = fma(convert_float8(c0) * sc_w, sa0, fma(mg_load_f8_bounded(gsg, M - rm0), (float8)(sc_off), f0));
-        if (has_m1) f1 = fma(convert_float8(c1) * sc_w, sa1, fma(mg_load_f8_bounded(gsg + 8, M - (rm0 + 8)), (float8)(sc_off), f1));
+        if (has_m1) {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
+            a10 = as_short8(vload8(0, &ab[0])); a11 = as_short8(vload8(0, &ab[8]));
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x), p1 = mg_q4_u32_to_i8x8(wq0.y), p2 = mg_q4_u32_to_i8x8(wq0.z), p3 = mg_q4_u32_to_i8x8(wq0.w);
+            const int8 b0v = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0v, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0v, c1);
+        }
+        if (((kb + 1) % chunks_per_group) == 0) {
+            const int g = kb / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
+            f0 = fma(convert_float8(c0) * sc_w, sa0, fma(mg_load_f8_bounded(gsg, M - rm0), (float8)(sc_off), f0));
+            if (has_m1) f1 = fma(convert_float8(c1) * sc_w, sa1, fma(mg_load_f8_bounded(gsg + 8, M - (rm0 + 8)), (float8)(sc_off), f1));
+            c0 = (int8)(0); c1 = c0;
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x), p1 = mg_q4_u32_to_i8x8(wq1.y), p2 = mg_q4_u32_to_i8x8(wq1.z), p3 = mg_q4_u32_to_i8x8(wq1.w);
+            const int8 b1v = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1v, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1v, c1);
+        }
+        if (((kb + 2) % chunks_per_group) == 0) {
+            const int g = (kb + 1) / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
+            f0 = fma(convert_float8(c0) * sc_w, sa0, fma(mg_load_f8_bounded(gsg, M - rm0), (float8)(sc_off), f0));
+            if (has_m1) f1 = fma(convert_float8(c1) * sc_w, sa1, fma(mg_load_f8_bounded(gsg + 8, M - (rm0 + 8)), (float8)(sc_off), f1));
+            c0 = (int8)(0); c1 = c0;
+        }
     }
     if (sg > 0) {
         #pragma unroll
@@ -6192,7 +6424,7 @@ kernel void mg_q4_xmx_m16_sk8_i8_bf16(
     const global half*  restrict Wsc_T,
     const global half*  restrict Woff_T,
     global ushort*      restrict C,
-    const int M, const int K, const int N
+    const int M, const int K, const int N, const int gs
 ) {
     local float s_acc[7][2][8][16];
     const int sg   = (int)get_sub_group_id();
@@ -6203,7 +6435,6 @@ kernel void mg_q4_xmx_m16_sk8_i8_bf16(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
     const int K2   = K >> 1;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
     const bool has_m1 = (rm0 + 8 < M);
@@ -6211,46 +6442,62 @@ kernel void mg_q4_xmx_m16_sk8_i8_bf16(
     const float8 sa1 = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
     float8 f0 = (float8)(0.0f), f1 = f0;
 
-    const int g_chunk = (G + 7) >> 3;
-    const int g0 = sg * g_chunk;
-    const int g1 = min(G, g0 + g_chunk);
-    for (int g = g0; g < g1; ++g) {
-        int8 c0 = (int8)(0), c1 = c0;
-        #pragma unroll 1
-        for (int s = 0; s < 4; ++s) {
-            const int k0 = (g << 8) + (s << 6);
-            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-            const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-            short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
-            {
-                ushort ab[16];
-                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
-                a00 = as_short8(vload8(0, &ab[0])); a01 = as_short8(vload8(0, &ab[8]));
-            }
-            if (has_m1) {
-                ushort ab[16];
-                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
-                a10 = as_short8(vload8(0, &ab[0])); a11 = as_short8(vload8(0, &ab[8]));
-            }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x), p1 = mg_q4_u32_to_i8x8(wq0.y), p2 = mg_q4_u32_to_i8x8(wq0.z), p3 = mg_q4_u32_to_i8x8(wq0.w);
-                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
-            }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x), p1 = mg_q4_u32_to_i8x8(wq1.y), p2 = mg_q4_u32_to_i8x8(wq1.z), p3 = mg_q4_u32_to_i8x8(wq1.w);
-                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
-            }
+    // Split-K over 64-K blocks (chunks kb, kb+1); rescale between the two MADs
+    // when a group boundary falls between chunks. gs=256 -> boundary every 8 chunks.
+    const int chunks_per_group = gs >> 5;
+    const int nblocks = (K >> 5) >> 1;
+    const int b_chunk = (nblocks + 7) >> 3;
+    const int b0 = sg * b_chunk;
+    const int b1 = min(nblocks, b0 + b_chunk);
+    int8 c0 = (int8)(0), c1 = c0;
+    for (int b = b0; b < b1; ++b) {
+        const int kb = b << 1;
+        const int k0 = kb << 5;
+        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
+        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
+        {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
+            a00 = as_short8(vload8(0, &ab[0])); a01 = as_short8(vload8(0, &ab[8]));
         }
-        const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
-        const float sc_w   = (float)Wsc_T[gn];
-        const float sc_off = sc_w * (float)Woff_T[gn];
-        const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
-        f0 = fma(convert_float8(c0) * sc_w, sa0, fma(mg_load_f8_bounded(gsg, M - rm0), (float8)(sc_off), f0));
-        if (has_m1) f1 = fma(convert_float8(c1) * sc_w, sa1, fma(mg_load_f8_bounded(gsg + 8, M - (rm0 + 8)), (float8)(sc_off), f1));
+        if (has_m1) {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
+            a10 = as_short8(vload8(0, &ab[0])); a11 = as_short8(vload8(0, &ab[8]));
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x), p1 = mg_q4_u32_to_i8x8(wq0.y), p2 = mg_q4_u32_to_i8x8(wq0.z), p3 = mg_q4_u32_to_i8x8(wq0.w);
+            const int8 b0v = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0v, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0v, c1);
+        }
+        if (((kb + 1) % chunks_per_group) == 0) {
+            const int g = kb / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
+            f0 = fma(convert_float8(c0) * sc_w, sa0, fma(mg_load_f8_bounded(gsg, M - rm0), (float8)(sc_off), f0));
+            if (has_m1) f1 = fma(convert_float8(c1) * sc_w, sa1, fma(mg_load_f8_bounded(gsg + 8, M - (rm0 + 8)), (float8)(sc_off), f1));
+            c0 = (int8)(0); c1 = c0;
+        }
+        {
+            const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x), p1 = mg_q4_u32_to_i8x8(wq1.y), p2 = mg_q4_u32_to_i8x8(wq1.z), p3 = mg_q4_u32_to_i8x8(wq1.w);
+            const int8 b1v = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1v, c0);
+            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1v, c1);
+        }
+        if (((kb + 2) % chunks_per_group) == 0) {
+            const int g = (kb + 1) / chunks_per_group;
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
+            f0 = fma(convert_float8(c0) * sc_w, sa0, fma(mg_load_f8_bounded(gsg, M - rm0), (float8)(sc_off), f0));
+            if (has_m1) f1 = fma(convert_float8(c1) * sc_w, sa1, fma(mg_load_f8_bounded(gsg + 8, M - (rm0 + 8)), (float8)(sc_off), f1));
+            c0 = (int8)(0); c1 = c0;
+        }
     }
     if (sg > 0) {
         #pragma unroll
@@ -6475,7 +6722,7 @@ kernel void mg_q4_xmx_m32_sk8_i8_bf16(
     const global half*  restrict Wsc_T,
     const global half*  restrict Woff_T,
     global ushort*      restrict C,
-    const int M, const int K, const int N
+    const int M, const int K, const int N, const int gs
 ) {
     local float s_acc[7][4][8][16];
     const int sg   = (int)get_sub_group_id();
@@ -6486,67 +6733,85 @@ kernel void mg_q4_xmx_m32_sk8_i8_bf16(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
     const int K2   = K >> 1;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
     const bool has_m1 = (rm0 + 8  < M);
     const bool has_m2 = (rm0 + 16 < M);
     const bool has_m3 = (rm0 + 24 < M);
-    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0;
+    const float8 sa[4] = {
+        mg_load_half8_bounded(A_sc + rm0, M - rm0),
+        has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f),
+        has_m2 ? mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16)) : (float8)(0.0f),
+        has_m3 ? mg_load_half8_bounded(A_sc + rm0 + 24, M - (rm0 + 24)) : (float8)(0.0f)
+    };
+    float8 f[4] = { (float8)(0.0f), (float8)(0.0f), (float8)(0.0f), (float8)(0.0f) };
 
-    const int g_chunk = (G + 7) >> 3;
-    const int g0 = sg * g_chunk;
-    const int g1 = min(G, g0 + g_chunk);
-    for (int g = g0; g < g1; ++g) {
-        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0;
-        #pragma unroll 1
-        for (int s = 0; s < 4; ++s) {
-            const int k0 = (g << 8) + (s << 6);
-            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-            const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
-                (long)A_i8, K - 1, M - 1, K - 1, (int2)(k0 >> 1, rm0));
+    // Split-K over 64-K blocks (chunks kb, kb+1), one row-group at a time so
+    // only one 2d_block_read (both halves) is live across the rescale.
+    // Rescale between the two MADs when a group boundary falls between chunks;
+    // gs=256 -> boundary every 8 chunks.
+    const int chunks_per_group = gs >> 5;
+    const int nblocks = (K >> 5) >> 1;
+    const int b_chunk = (nblocks + 7) >> 3;
+    const int b0 = sg * b_chunk;
+    const int b1 = min(nblocks, b0 + b_chunk);
+    int8 c[4] = { (int8)(0), (int8)(0), (int8)(0), (int8)(0) };
+    for (int b = b0; b < b1; ++b) {
+        const int kb = b << 1;
+        const int k0 = kb << 5;
+        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
+        const int8 b0v = mg_q4_u32_to_i8x8_2(wq0);
+        const int8 b1v = mg_q4_u32_to_i8x8_2(wq1);
+        const bool bnd1 = ((kb + 1) % chunks_per_group) == 0;
+        const bool bnd2 = ((kb + 2) % chunks_per_group) == 0;
+        const int g1 = kb / chunks_per_group;
+        const int g2 = (kb + 1) / chunks_per_group;
+        const size_t gn1 = (size_t)g1 * (size_t)N + (size_t)wcol;
+        const size_t gn2 = (size_t)g2 * (size_t)N + (size_t)wcol;
+        const float sc_w1  = bnd1 ? (float)Wsc_T[gn1] : 0.0f;
+        const float sc_off1 = bnd1 ? sc_w1 * (float)Woff_T[gn1] : 0.0f;
+        const float sc_w2  = bnd2 ? (float)Wsc_T[gn2] : 0.0f;
+        const float sc_off2 = bnd2 ? sc_w2 * (float)Woff_T[gn2] : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if ((r == 1 && !has_m1) || (r == 2 && !has_m2) || (r == 3 && !has_m3)) continue;
+            short8 a0, a1;
             {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x), p1 = mg_q4_u32_to_i8x8(wq0.y), p2 = mg_q4_u32_to_i8x8(wq0.z), p3 = mg_q4_u32_to_i8x8(wq0.w);
-                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b0, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b0, c1);
-                if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b0, c2);
-                if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b0, c3);
+                ushort ab[16];
+                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8 * r), ab);
+                a0 = as_short8(vload8(0, &ab[0]));
+                a1 = as_short8(vload8(0, &ab[8]));
             }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x), p1 = mg_q4_u32_to_i8x8(wq1.y), p2 = mg_q4_u32_to_i8x8(wq1.z), p3 = mg_q4_u32_to_i8x8(wq1.w);
-                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b1, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b1, c1);
-                if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b1, c2);
-                if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b1, c3);
+            c[r] = intel_sub_group_i8_i8_matrix_mad_k32(a0, b0v, c[r]);
+            if (bnd1) {
+                const float8 gs = mg_load_f8_bounded(A_gsum_T + (size_t)g1 * (size_t)M + (size_t)(rm0 + 8 * r), M - (rm0 + 8 * r));
+                f[r] = fma(convert_float8(c[r]) * sc_w1, sa[r], fma(gs, (float8)(sc_off1), f[r]));
+                c[r] = (int8)(0);
+            }
+            c[r] = intel_sub_group_i8_i8_matrix_mad_k32(a1, b1v, c[r]);
+            if (bnd2) {
+                const float8 gs = mg_load_f8_bounded(A_gsum_T + (size_t)g2 * (size_t)M + (size_t)(rm0 + 8 * r), M - (rm0 + 8 * r));
+                f[r] = fma(convert_float8(c[r]) * sc_w2, sa[r], fma(gs, (float8)(sc_off2), f[r]));
+                c[r] = (int8)(0);
             }
         }
-        const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
-        const float sc_w   = (float)Wsc_T[gn];
-        const float sc_off = sc_w * (float)Woff_T[gn];
-        const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
-        f0 = fma(convert_float8(c0) * sc_w, mg_load_half8_bounded(A_sc + rm0, M - rm0), fma(mg_load_f8_bounded(gsg, M - rm0), (float8)(sc_off), f0));
-        if (has_m1) f1 = fma(convert_float8(c1) * sc_w, mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)), fma(mg_load_f8_bounded(gsg + 8, M - (rm0 + 8)), (float8)(sc_off), f1));
-        if (has_m2) f2 = fma(convert_float8(c2) * sc_w, mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16)), fma(mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)), (float8)(sc_off), f2));
-        if (has_m3) f3 = fma(convert_float8(c3) * sc_w, mg_load_half8_bounded(A_sc + rm0 + 24, M - (rm0 + 24)), fma(mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)), (float8)(sc_off), f3));
     }
     if (sg > 0) {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            s_acc[sg - 1][0][r][lane] = f0[r]; s_acc[sg - 1][1][r][lane] = f1[r];
-            s_acc[sg - 1][2][r][lane] = f2[r]; s_acc[sg - 1][3][r][lane] = f3[r];
+            s_acc[sg - 1][0][r][lane] = f[0][r]; s_acc[sg - 1][1][r][lane] = f[1][r];
+            s_acc[sg - 1][2][r][lane] = f[2][r]; s_acc[sg - 1][3][r][lane] = f[3][r];
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0 && col < N) {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            if (rm0 + r < M)      { float s = f0[r]; for (int i = 0; i < 7; ++i) s += s_acc[i][0][r][lane]; C[(size_t)(rm0 + r)      * (size_t)N + (size_t)col] = mg_f2bf(s); }
-            if (rm0 + 8 + r < M)  { float s = f1[r]; for (int i = 0; i < 7; ++i) s += s_acc[i][1][r][lane]; C[(size_t)(rm0 + 8 + r)  * (size_t)N + (size_t)col] = mg_f2bf(s); }
-            if (rm0 + 16 + r < M) { float s = f2[r]; for (int i = 0; i < 7; ++i) s += s_acc[i][2][r][lane]; C[(size_t)(rm0 + 16 + r) * (size_t)N + (size_t)col] = mg_f2bf(s); }
-            if (rm0 + 24 + r < M) { float s = f3[r]; for (int i = 0; i < 7; ++i) s += s_acc[i][3][r][lane]; C[(size_t)(rm0 + 24 + r) * (size_t)N + (size_t)col] = mg_f2bf(s); }
+            if (rm0 + r < M)      { float s = f[0][r]; for (int i = 0; i < 7; ++i) s += s_acc[i][0][r][lane]; C[(size_t)(rm0 + r)      * (size_t)N + (size_t)col] = mg_f2bf(s); }
+            if (rm0 + 8 + r < M)  { float s = f[1][r]; for (int i = 0; i < 7; ++i) s += s_acc[i][1][r][lane]; C[(size_t)(rm0 + 8 + r)  * (size_t)N + (size_t)col] = mg_f2bf(s); }
+            if (rm0 + 16 + r < M) { float s = f[2][r]; for (int i = 0; i < 7; ++i) s += s_acc[i][2][r][lane]; C[(size_t)(rm0 + 16 + r) * (size_t)N + (size_t)col] = mg_f2bf(s); }
+            if (rm0 + 24 + r < M) { float s = f[3][r]; for (int i = 0; i < 7; ++i) s += s_acc[i][3][r][lane]; C[(size_t)(rm0 + 24 + r) * (size_t)N + (size_t)col] = mg_f2bf(s); }
         }
     }
 }
@@ -6564,7 +6829,7 @@ kernel void mg_q4_xmx_m32_sk4_i8_f32(
     const global half*  restrict Woff_T,
     global float*       restrict C,
     const int M, const int K, const int N,
-    const float out_mult, const float softcap
+    const float out_mult, const float softcap, const int gs
 ) {
     local float s_acc[3][4][8][16];
     const int sg   = (int)get_sub_group_id();
@@ -6575,64 +6840,82 @@ kernel void mg_q4_xmx_m32_sk4_i8_f32(
 
     const int col  = n0 + lane;
     const int wcol = min(col, N - 1);
-    const int G    = K >> 8;
     const int K2   = K >> 1;
     const global uchar* wrow = Wp + (size_t)wcol * (size_t)K2;
     const bool has_m1 = (rm0 + 8  < M);
     const bool has_m2 = (rm0 + 16 < M);
     const bool has_m3 = (rm0 + 24 < M);
-    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0;
+    const float8 sa[4] = {
+        mg_load_half8_bounded(A_sc + rm0, M - rm0),
+        has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f),
+        has_m2 ? mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16)) : (float8)(0.0f),
+        has_m3 ? mg_load_half8_bounded(A_sc + rm0 + 24, M - (rm0 + 24)) : (float8)(0.0f)
+    };
+    float8 f[4] = { (float8)(0.0f), (float8)(0.0f), (float8)(0.0f), (float8)(0.0f) };
 
-    for (int g = sg; g < G; g += 4) {
-        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0;
-        #pragma unroll 1
-        for (int s = 0; s < 4; ++s) {
-            const int k0 = (g << 8) + (s << 6);
-            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-            const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
-                (long)A_i8, K - 1, M - 1, K - 1, (int2)(k0 >> 1, rm0));
+    // Split-K over 64-K blocks (chunks kb, kb+1), strided by sub-group, one
+    // row-group at a time so only one 2d_block_read (both halves) is live
+    // across the rescale. Rescale between the two MADs when a group boundary
+    // falls between chunks. gs=256 -> boundary every 8 chunks.
+    const int chunks_per_group = gs >> 5;
+    const int nblocks = (K >> 5) >> 1;
+    int8 c[4] = { (int8)(0), (int8)(0), (int8)(0), (int8)(0) };
+    for (int b = sg; b < nblocks; b += 4) {
+        const int kb = b << 1;
+        const int k0 = kb << 5;
+        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
+        const int8 b0v = mg_q4_u32_to_i8x8_2(wq0);
+        const int8 b1v = mg_q4_u32_to_i8x8_2(wq1);
+        const bool bnd1 = ((kb + 1) % chunks_per_group) == 0;
+        const bool bnd2 = ((kb + 2) % chunks_per_group) == 0;
+        const int g1 = kb / chunks_per_group;
+        const int g2 = (kb + 1) / chunks_per_group;
+        const size_t gn1 = (size_t)g1 * (size_t)N + (size_t)wcol;
+        const size_t gn2 = (size_t)g2 * (size_t)N + (size_t)wcol;
+        const float sc_w1  = bnd1 ? (float)Wsc_T[gn1] : 0.0f;
+        const float sc_off1 = bnd1 ? sc_w1 * (float)Woff_T[gn1] : 0.0f;
+        const float sc_w2  = bnd2 ? (float)Wsc_T[gn2] : 0.0f;
+        const float sc_off2 = bnd2 ? sc_w2 * (float)Woff_T[gn2] : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if ((r == 1 && !has_m1) || (r == 2 && !has_m2) || (r == 3 && !has_m3)) continue;
+            short8 a0, a1;
             {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x), p1 = mg_q4_u32_to_i8x8(wq0.y), p2 = mg_q4_u32_to_i8x8(wq0.z), p3 = mg_q4_u32_to_i8x8(wq0.w);
-                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b0, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b0, c1);
-                if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b0, c2);
-                if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b0, c3);
+                ushort ab[16];
+                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8 * r), ab);
+                a0 = as_short8(vload8(0, &ab[0]));
+                a1 = as_short8(vload8(0, &ab[8]));
             }
-            {
-                const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x), p1 = mg_q4_u32_to_i8x8(wq1.y), p2 = mg_q4_u32_to_i8x8(wq1.z), p3 = mg_q4_u32_to_i8x8(wq1.w);
-                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-                c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b1, c0);
-                if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b1, c1);
-                if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b1, c2);
-                if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b1, c3);
+            c[r] = intel_sub_group_i8_i8_matrix_mad_k32(a0, b0v, c[r]);
+            if (bnd1) {
+                const float8 gs = mg_load_f8_bounded(A_gsum_T + (size_t)g1 * (size_t)M + (size_t)(rm0 + 8 * r), M - (rm0 + 8 * r));
+                f[r] = fma(convert_float8(c[r]) * sc_w1, sa[r], fma(gs, (float8)(sc_off1), f[r]));
+                c[r] = (int8)(0);
+            }
+            c[r] = intel_sub_group_i8_i8_matrix_mad_k32(a1, b1v, c[r]);
+            if (bnd2) {
+                const float8 gs = mg_load_f8_bounded(A_gsum_T + (size_t)g2 * (size_t)M + (size_t)(rm0 + 8 * r), M - (rm0 + 8 * r));
+                f[r] = fma(convert_float8(c[r]) * sc_w2, sa[r], fma(gs, (float8)(sc_off2), f[r]));
+                c[r] = (int8)(0);
             }
         }
-        const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
-        const float sc_w   = (float)Wsc_T[gn];
-        const float sc_off = sc_w * (float)Woff_T[gn];
-        const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
-        f0 = fma(convert_float8(c0) * sc_w, mg_load_half8_bounded(A_sc + rm0, M - rm0), fma(mg_load_f8_bounded(gsg, M - rm0), (float8)(sc_off), f0));
-        if (has_m1) f1 = fma(convert_float8(c1) * sc_w, mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)), fma(mg_load_f8_bounded(gsg + 8, M - (rm0 + 8)), (float8)(sc_off), f1));
-        if (has_m2) f2 = fma(convert_float8(c2) * sc_w, mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16)), fma(mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)), (float8)(sc_off), f2));
-        if (has_m3) f3 = fma(convert_float8(c3) * sc_w, mg_load_half8_bounded(A_sc + rm0 + 24, M - (rm0 + 24)), fma(mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)), (float8)(sc_off), f3));
     }
     if (sg > 0) {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            s_acc[sg - 1][0][r][lane] = f0[r]; s_acc[sg - 1][1][r][lane] = f1[r];
-            s_acc[sg - 1][2][r][lane] = f2[r]; s_acc[sg - 1][3][r][lane] = f3[r];
+            s_acc[sg - 1][0][r][lane] = f[0][r]; s_acc[sg - 1][1][r][lane] = f[1][r];
+            s_acc[sg - 1][2][r][lane] = f[2][r]; s_acc[sg - 1][3][r][lane] = f[3][r];
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0 && col < N) {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            if (rm0 + r < M)      C[(size_t)(rm0 + r)      * (size_t)N + (size_t)col] = mg_softcap(f0[r] + s_acc[0][0][r][lane] + s_acc[1][0][r][lane] + s_acc[2][0][r][lane], out_mult, softcap);
-            if (rm0 + 8 + r < M)  C[(size_t)(rm0 + 8 + r)  * (size_t)N + (size_t)col] = mg_softcap(f1[r] + s_acc[0][1][r][lane] + s_acc[1][1][r][lane] + s_acc[2][1][r][lane], out_mult, softcap);
-            if (rm0 + 16 + r < M) C[(size_t)(rm0 + 16 + r) * (size_t)N + (size_t)col] = mg_softcap(f2[r] + s_acc[0][2][r][lane] + s_acc[1][2][r][lane] + s_acc[2][2][r][lane], out_mult, softcap);
-            if (rm0 + 24 + r < M) C[(size_t)(rm0 + 24 + r) * (size_t)N + (size_t)col] = mg_softcap(f3[r] + s_acc[0][3][r][lane] + s_acc[1][3][r][lane] + s_acc[2][3][r][lane], out_mult, softcap);
+            if (rm0 + r < M)      C[(size_t)(rm0 + r)      * (size_t)N + (size_t)col] = mg_softcap(f[0][r] + s_acc[0][0][r][lane] + s_acc[1][0][r][lane] + s_acc[2][0][r][lane], out_mult, softcap);
+            if (rm0 + 8 + r < M)  C[(size_t)(rm0 + 8 + r)  * (size_t)N + (size_t)col] = mg_softcap(f[1][r] + s_acc[0][1][r][lane] + s_acc[1][1][r][lane] + s_acc[2][1][r][lane], out_mult, softcap);
+            if (rm0 + 16 + r < M) C[(size_t)(rm0 + 16 + r) * (size_t)N + (size_t)col] = mg_softcap(f[2][r] + s_acc[0][2][r][lane] + s_acc[1][2][r][lane] + s_acc[2][2][r][lane], out_mult, softcap);
+            if (rm0 + 24 + r < M) C[(size_t)(rm0 + 24 + r) * (size_t)N + (size_t)col] = mg_softcap(f[3][r] + s_acc[0][3][r][lane] + s_acc[1][3][r][lane] + s_acc[2][3][r][lane], out_mult, softcap);
         }
     }
 }
@@ -11551,7 +11834,7 @@ kernel void mg_dp_gemm_i8(
     const global half*  restrict Wsc_T,
     const global half*  restrict Woff_T,
     global ushort*      restrict C,
-    const int M, const int n_cnt, const int K, const int N_full, const int n_begin
+    const int M, const int n_cnt, const int K, const int N_full, const int n_begin, const int gs
 ) {
     MG_DP_WG_SWIZZLE(wg_x, wg_y)
     const int sg     = (int)get_sub_group_id();       // 0..15
@@ -11566,7 +11849,6 @@ kernel void mg_dp_gemm_i8(
     const bool live_n1 = (nt0 + 1 < nt_tot);
     const int ntc1     = live_n1 ? (nt0 + 1) : 0;
     const int kb_tot   = K >> 5;
-    const int G        = K >> 8;
     const global uint* wt0 = Wq_strip + (long)nt0  * (long)kb_tot * 128L;
     const global uint* wt1 = Wq_strip + (long)ntc1 * (long)kb_tot * 128L;
 
@@ -11586,59 +11868,92 @@ kernel void mg_dp_gemm_i8(
 
     float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0;
 
-    for (int g = 0; g < G; ++g) {
-        const int kb = g << 3;
-        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
-        #pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            const int kbh = kb + 2 * h;
-            const int kp  = kbh + 4;
-            if (kp < kb_tot) {
-                if (sgn == 0) {
-                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(kp * 16, rm0));
-                }
-                if (sgm == 0) {
-                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
-                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
-                }
+    // 64-K blocks: one flat block read + two k32 MADs (chunks kbh, kbh+1).
+    // Rescale between the two MADs when a group boundary falls between chunks;
+    // gs=256 -> boundary every 8 chunks (identical to the original per-group loop).
+    const int chunks_per_group = gs >> 5;
+    int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+    for (int kb = 0; kb < kb_tot; kb += 2) {
+        const int kp = kb + 2;
+        if (kp < kb_tot) {
+            if (sgn == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(kp * 16, rm0));
             }
-            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
-                (long)A_i8, K - 1, M - 1, K - 1, (int2)(kbh * 16, rm0));
-            const int8 b00 = MG_DP_LDB(wt0, kbh),     b01 = MG_DP_LDB(wt1, kbh);
-            const int8 b10 = MG_DP_LDB(wt0, kbh + 1), b11 = MG_DP_LDB(wt1, kbh + 1);
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b01, d0);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b01, d1);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b01, d2);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b01, d3);
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b11, d0);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b11, d1);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b11, d2);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b11, d3);
+            if (sgm == 0) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+            }
         }
-        const size_t goff_n = (size_t)g * (size_t)N_full;
-        const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
-        const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
-        const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
-        const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
-        const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
-        float8 gs0, gs1, gs2, gs3;
-        if (m_full) {
-            gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
-            gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
-        } else {
-            gs0 = mg_load_f8_bounded(gsg, M - rm0);
-            gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
-            gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
-            gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+        const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A_i8, K - 1, M - 1, K - 1, (int2)(kb * 16, rm0));
+        const int8 b00 = MG_DP_LDB(wt0, kb),     b01 = MG_DP_LDB(wt1, kb);
+        const int8 b10 = MG_DP_LDB(wt0, kb + 1), b11 = MG_DP_LDB(wt1, kb + 1);
+        c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b01, d0);
+        c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b01, d1);
+        c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b01, d2);
+        c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b01, d3);
+        if (((kb + 1) % chunks_per_group) == 0) {
+            // Group boundary between chunks kb and kb+1: rescale group g = kb / chunks_per_group.
+            const int g = kb / chunks_per_group;
+            const size_t goff_n = (size_t)g * (size_t)N_full;
+            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+            const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+            float8 gs0, gs1, gs2, gs3;
+            if (m_full) {
+                gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+            } else {
+                gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+            }
+            f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+            f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+            f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+            f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+            f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+            f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+            f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+            f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+            c0 = (int8)(0); c1 = c0; c2 = c0; c3 = c0; d0 = c0; d1 = c0; d2 = c0; d3 = c0;
         }
-        f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
-        f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
-        f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
-        f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
-        f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
-        f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
-        f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
-        f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+        c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b11, d0);
+        c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b11, d1);
+        c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b11, d2);
+        c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b11, d3);
+        if (((kb + 2) % chunks_per_group) == 0) {
+            // Group boundary after chunk kb+1: rescale group g = (kb+1) / chunks_per_group.
+            const int g = (kb + 1) / chunks_per_group;
+            const size_t goff_n = (size_t)g * (size_t)N_full;
+            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+            const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+            float8 gs0, gs1, gs2, gs3;
+            if (m_full) {
+                gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+            } else {
+                gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+            }
+            f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+            f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+            f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+            f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+            f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+            f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+            f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+            f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+            c0 = (int8)(0); c1 = c0; c2 = c0; c3 = c0; d0 = c0; d1 = c0; d2 = c0; d3 = c0;
+        }
     }
 
     MG_DP_STORE8_BF16(colx0, rm0 +  0, f0);
@@ -11665,7 +11980,7 @@ kernel void mg_dp_gemm_i8_sm(
     const global half*  restrict Wsc_T,
     const global half*  restrict Woff_T,
     global ushort*      restrict C,
-    const int M, const int n_cnt, const int K, const int N_full, const int n_begin
+    const int M, const int n_cnt, const int K, const int N_full, const int n_begin, const int gs
 ) {
     MG_DP_WG_SWIZZLE(wg_x, wg_y)
     const int sg     = (int)get_sub_group_id();       // 0..7
@@ -11680,7 +11995,6 @@ kernel void mg_dp_gemm_i8_sm(
     const bool live_n1 = (nt0 + 1 < nt_tot);
     const int ntc1     = live_n1 ? (nt0 + 1) : 0;
     const int kb_tot   = K >> 5;
-    const int G        = K >> 8;
     const global uint* wt0 = Wq_strip + (long)nt0  * (long)kb_tot * 128L;
     const global uint* wt1 = Wq_strip + (long)ntc1 * (long)kb_tot * 128L;
 
@@ -11700,59 +12014,90 @@ kernel void mg_dp_gemm_i8_sm(
 
     float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0;
 
-    for (int g = 0; g < G; ++g) {
-        const int kb = g << 3;
-        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
-        #pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            const int kbh = kb + 2 * h;
-            const int kp  = kbh + 4;
-            if (kp < kb_tot) {
-                if (sgn == 0) {
-                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(kp * 16, rm0));
-                }
-                if (sgm == 0) {
-                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
-                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
-                }
+    // 64-K blocks: one flat block read + two k32 MADs (chunks kbh, kbh+1).
+    // Rescale between the two MADs when a group boundary falls between chunks;
+    // gs=256 -> boundary every 8 chunks (identical to the original per-group loop).
+    const int chunks_per_group = gs >> 5;
+    int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+    for (int kb = 0; kb < kb_tot; kb += 2) {
+        const int kp = kb + 2;
+        if (kp < kb_tot) {
+            if (sgn == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(kp * 16, rm0));
             }
-            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
-                (long)A_i8, K - 1, M - 1, K - 1, (int2)(kbh * 16, rm0));
-            const int8 b00 = MG_DP_LDB(wt0, kbh),     b01 = MG_DP_LDB(wt1, kbh);
-            const int8 b10 = MG_DP_LDB(wt0, kbh + 1), b11 = MG_DP_LDB(wt1, kbh + 1);
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b01, d0);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b01, d1);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b01, d2);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b01, d3);
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b11, d0);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b11, d1);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b11, d2);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b11, d3);
+            if (sgm == 0) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+            }
         }
-        const size_t goff_n = (size_t)g * (size_t)N_full;
-        const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
-        const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
-        const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
-        const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
-        const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
-        float8 gs0, gs1, gs2, gs3;
-        if (m_full) {
-            gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
-            gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
-        } else {
-            gs0 = mg_load_f8_bounded(gsg, M - rm0);
-            gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
-            gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
-            gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+        const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A_i8, K - 1, M - 1, K - 1, (int2)(kb * 16, rm0));
+        const int8 b00 = MG_DP_LDB(wt0, kb),     b01 = MG_DP_LDB(wt1, kb);
+        const int8 b10 = MG_DP_LDB(wt0, kb + 1), b11 = MG_DP_LDB(wt1, kb + 1);
+        c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b01, d0);
+        c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b01, d1);
+        c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b01, d2);
+        c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b01, d3);
+        if (((kb + 1) % chunks_per_group) == 0) {
+            const int g = kb / chunks_per_group;
+            const size_t goff_n = (size_t)g * (size_t)N_full;
+            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+            const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+            float8 gs0, gs1, gs2, gs3;
+            if (m_full) {
+                gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+            } else {
+                gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+            }
+            f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+            f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+            f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+            f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+            f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+            f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+            f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+            f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+            c0 = (int8)(0); c1 = c0; c2 = c0; c3 = c0; d0 = c0; d1 = c0; d2 = c0; d3 = c0;
         }
-        f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
-        f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
-        f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
-        f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
-        f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
-        f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
-        f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
-        f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+        c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b11, d0);
+        c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b11, d1);
+        c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b11, d2);
+        c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b11, d3);
+        if (((kb + 2) % chunks_per_group) == 0) {
+            const int g = (kb + 1) / chunks_per_group;
+            const size_t goff_n = (size_t)g * (size_t)N_full;
+            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+            const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+            float8 gs0, gs1, gs2, gs3;
+            if (m_full) {
+                gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+            } else {
+                gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+            }
+            f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+            f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+            f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+            f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+            f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+            f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+            f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+            f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+            c0 = (int8)(0); c1 = c0; c2 = c0; c3 = c0; d0 = c0; d1 = c0; d2 = c0; d3 = c0;
+        }
     }
 
     MG_DP_STORE8_BF16(colx0, rm0 +  0, f0);
