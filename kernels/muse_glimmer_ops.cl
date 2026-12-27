@@ -13641,6 +13641,127 @@ kernel void mg_dp_gemm_i8(
     // chunks in 64-K pairs, rescale once per group after the inner loop.
     const int chunks_per_group = gs >> 5;
     const int G = K >> mg_ilog2(gs);
+    if (chunks_per_group == 1) {
+        // gs=32 fast path: one pair block-read covers chunks kb and kb+1;
+        // rescale each chunk sequentially with the same 8 accumulators.
+        for (int kb = 0; kb + 1 < kb_tot; kb += 2) {
+            const int kp = kb + 4;
+            if (kp < kb_tot) {
+                if (sgn == 0) {
+                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(kp * 16, rm0));
+                }
+                if (sgm == 0) {
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                }
+            }
+            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                (long)A_i8, K - 1, M - 1, K - 1, (int2)(kb * 16, rm0));
+            const int8 b00 = MG_DP_LDB(wt0, kb),     b01 = MG_DP_LDB(wt1, kb);
+            const int8 b10 = MG_DP_LDB(wt0, kb + 1), b11 = MG_DP_LDB(wt1, kb + 1);
+            int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b01, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b01, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b01, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b01, d3);
+            {
+                const int g = kb;
+                const size_t goff_n = (size_t)g * (size_t)N_full;
+                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+                const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+                float8 gs0, gs1, gs2, gs3;
+                if (m_full) {
+                    gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                    gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+                } else {
+                    gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                    gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                    gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                    gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+                }
+                f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+                f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+                f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+                f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+                f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+                f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+                f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+                f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+            }
+            c0 = (int8)(0); c1 = c0; c2 = c0; c3 = c0; d0 = c0; d1 = c0; d2 = c0; d3 = c0;
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b11, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b11, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b11, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b11, d3);
+            {
+                const int g = kb + 1;
+                const size_t goff_n = (size_t)g * (size_t)N_full;
+                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+                const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+                float8 gs0, gs1, gs2, gs3;
+                if (m_full) {
+                    gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                    gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+                } else {
+                    gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                    gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                    gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                    gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+                }
+                f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+                f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+                f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+                f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+                f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+                f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+                f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+                f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+            }
+        }
+        if (kb_tot & 1) {
+            const int kb = kb_tot - 1;
+            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                (long)A_i8, K - 1, M - 1, K - 1, (int2)(kb * 16, rm0));
+            const int8 w0 = MG_DP_LDB(wt0, kb), w1 = MG_DP_LDB(wt1, kb);
+            int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), w0, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), w1, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), w0, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), w1, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), w0, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), w1, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), w0, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), w1, d3);
+            const int g = kb;
+            const size_t goff_n = (size_t)g * (size_t)N_full;
+            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+            const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+            float8 gs0, gs1, gs2, gs3;
+            if (m_full) {
+                gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+            } else {
+                gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+            }
+            f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+            f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+            f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+            f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+            f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+            f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+            f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+            f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+        }
+        goto dp_done;
+    }
     for (int gidx = 0; gidx < G; ++gidx) {
         const int kb0 = gidx * chunks_per_group;
         int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
@@ -13709,6 +13830,7 @@ kernel void mg_dp_gemm_i8(
     }
         }
 
+dp_done:
     MG_DP_STORE8_BF16(colx0, rm0 +  0, f0);
     MG_DP_STORE8_BF16(colx0, rm0 +  8, f1);
     MG_DP_STORE8_BF16(colx0, rm0 + 16, f2);
@@ -13771,6 +13893,127 @@ kernel void mg_dp_gemm_i8_sm(
     // chunks in 64-K pairs, rescale once per group after the inner loop.
     const int chunks_per_group = gs >> 5;
     const int G = K >> mg_ilog2(gs);
+    if (chunks_per_group == 1) {
+        // gs=32 fast path: one pair block-read covers chunks kb and kb+1;
+        // rescale each chunk sequentially with the same 8 accumulators.
+        for (int kb = 0; kb + 1 < kb_tot; kb += 2) {
+            const int kp = kb + 4;
+            if (kp < kb_tot) {
+                if (sgn == 0) {
+                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(kp * 16, rm0));
+                }
+                if (sgm == 0) {
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                }
+            }
+            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                (long)A_i8, K - 1, M - 1, K - 1, (int2)(kb * 16, rm0));
+            const int8 b00 = MG_DP_LDB(wt0, kb),     b01 = MG_DP_LDB(wt1, kb);
+            const int8 b10 = MG_DP_LDB(wt0, kb + 1), b11 = MG_DP_LDB(wt1, kb + 1);
+            int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b01, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b01, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b01, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b01, d3);
+            {
+                const int g = kb;
+                const size_t goff_n = (size_t)g * (size_t)N_full;
+                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+                const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+                float8 gs0, gs1, gs2, gs3;
+                if (m_full) {
+                    gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                    gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+                } else {
+                    gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                    gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                    gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                    gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+                }
+                f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+                f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+                f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+                f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+                f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+                f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+                f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+                f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+            }
+            c0 = (int8)(0); c1 = c0; c2 = c0; c3 = c0; d0 = c0; d1 = c0; d2 = c0; d3 = c0;
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b11, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b11, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b11, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b11, d3);
+            {
+                const int g = kb + 1;
+                const size_t goff_n = (size_t)g * (size_t)N_full;
+                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+                const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+                float8 gs0, gs1, gs2, gs3;
+                if (m_full) {
+                    gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                    gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+                } else {
+                    gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                    gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                    gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                    gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+                }
+                f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+                f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+                f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+                f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+                f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+                f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+                f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+                f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+            }
+        }
+        if (kb_tot & 1) {
+            const int kb = kb_tot - 1;
+            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                (long)A_i8, K - 1, M - 1, K - 1, (int2)(kb * 16, rm0));
+            const int8 w0 = MG_DP_LDB(wt0, kb), w1 = MG_DP_LDB(wt1, kb);
+            int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), w0, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), w1, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), w0, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), w1, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), w0, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), w1, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), w0, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), w1, d3);
+            const int g = kb;
+            const size_t goff_n = (size_t)g * (size_t)N_full;
+            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+            const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+            float8 gs0, gs1, gs2, gs3;
+            if (m_full) {
+                gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+                gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+            } else {
+                gs0 = mg_load_f8_bounded(gsg, M - rm0);
+                gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+                gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+                gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+            }
+            f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+            f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+            f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+            f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+            f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+            f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+            f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+            f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+        }
+        goto dp_done;
+    }
     for (int gidx = 0; gidx < G; ++gidx) {
         const int kb0 = gidx * chunks_per_group;
         int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
@@ -13838,6 +14081,7 @@ kernel void mg_dp_gemm_i8_sm(
     }
         }
 
+dp_done:
     MG_DP_STORE8_BF16(colx0, rm0 +  0, f0);
     MG_DP_STORE8_BF16(colx0, rm0 +  8, f1);
     MG_DP_STORE8_BF16(colx0, rm0 + 16, f2);
