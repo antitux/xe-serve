@@ -82,7 +82,12 @@ class NcDFlash {
     ze_kernel_handle_t k_ctx_i8{}, k_attn_i8{};
     ze_kernel_handle_t k_bf16_gemv{}, k_bf16_gemv_m16{};
     ze_kernel_handle_t k_quant, k_i8, k_i8split, k_i8pre;
-    ze_kernel_handle_t k_q4quant{}, k_q4mm{}, k_q4split{}, k_q4split8{};
+    ze_kernel_handle_t k_q4quant{};
+    // Branch-specific handles: t16 kernels bake gs=256 (10 args); the row-major
+    // xmx kernels are gs-dynamic (11 args, trailing gs). Kept separate so the
+    // static ABI audit can resolve each launch to exactly one kernel.
+    ze_kernel_handle_t k_q4mm_t16{}, k_q4split_t16{}, k_q4split8_t16{};
+    ze_kernel_handle_t k_q4mm_xmx{}, k_q4split_xmx{}, k_q4split8_xmx{};
     void* gsum = nullptr;
 
     void* alloc(size_t bytes) { return rt.alloc_device(bytes, 64); }
@@ -94,19 +99,19 @@ class NcDFlash {
         auto mg = rt.load_module(kernels, "muse_glimmer_ops_decode128", flags + " -DMG_DECODE128_ONLY");
         k_q4quant = rt.get_kernel(mg, "mg_act_quant_i8");
         if (nc_dflash_default_on("XE_NC_DFLASH_Q4_T16")) {
-            k_q4mm = rt.try_get_kernel(mg, "mg_q4_t16_xmx_m16_i8_bf16");
-            if (k_q4mm) {
+            k_q4mm_t16 = rt.try_get_kernel(mg, "mg_q4_t16_xmx_m16_i8_bf16");
+            if (k_q4mm_t16) {
                 q4_t16 = true;
-                if (split_mode) k_q4split = rt.try_get_kernel(mg, "mg_q4_t16_xmx_m16_sk4_i8_bf16");
-                if (split_mode == 2) k_q4split8 = rt.try_get_kernel(mg, "mg_q4_t16_xmx_m16_sk8_i8_bf16");
+                if (split_mode) k_q4split_t16 = rt.try_get_kernel(mg, "mg_q4_t16_xmx_m16_sk4_i8_bf16");
+                if (split_mode == 2) k_q4split8_t16 = rt.try_get_kernel(mg, "mg_q4_t16_xmx_m16_sk8_i8_bf16");
             } else {
                 std::fprintf(stderr, "[nc-dflash2] T16 unavailable in this kernel pack, using row-major INT4\n");
             }
         }
         if (!q4_t16) {
-            k_q4mm = rt.get_kernel(mg, "mg_q4_xmx_m16_i8_bf16");
-            if (split_mode) k_q4split = rt.try_get_kernel(mg, "mg_q4_xmx_m16_sk4_i8_bf16");
-            if (split_mode == 2) k_q4split8 = rt.try_get_kernel(mg, "mg_q4_xmx_m16_sk8_i8_bf16");
+            k_q4mm_xmx = rt.get_kernel(mg, "mg_q4_xmx_m16_i8_bf16");
+            if (split_mode) k_q4split_xmx = rt.try_get_kernel(mg, "mg_q4_xmx_m16_sk4_i8_bf16");
+            if (split_mode == 2) k_q4split8_xmx = rt.try_get_kernel(mg, "mg_q4_xmx_m16_sk8_i8_bf16");
         }
         gsum = alloc(std::max(tap_capacity * H, B * I) / 256 * sizeof(float));
     }
@@ -314,14 +319,24 @@ class NcDFlash {
         const int n = w.n, k = w.k;
         if (w.q4) {
             // Same on-register unpack as Muse. Only activations are staged.
-            rt.launch(k_q4quant, m, 1, 1, 256, 1, 1, input, x8, sx, gsum, m, k);
-            const int splits = nc_dflash_q4_splits(split_mode, m, n, k, k_q4split != nullptr, k_q4split8 != nullptr);
-            if (splits == 8)
-                rt.launch(k_q4split8, n / 16, 1, 1, 128, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n);
-            else if (splits == 4)
-                rt.launch(k_q4split, n / 16, 1, 1, 64, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n);
-            else
-                rt.launch(k_q4mm, n / 64, (m + 15) / 16, 1, 64, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n);
+            // q4 path is gs=256-only (t16 kernels bake the group size).
+            rt.launch(k_q4quant, m, 1, 1, 256, 1, 1, input, x8, sx, gsum, m, k, 256);
+            const int splits = nc_dflash_q4_splits(split_mode, m, n, k, q4_t16 ? (k_q4split_t16 != nullptr) : (k_q4split_xmx != nullptr), q4_t16 ? (k_q4split8_t16 != nullptr) : (k_q4split8_xmx != nullptr));
+            if (q4_t16) {
+                if (splits == 8)
+                    rt.launch(k_q4split8_t16, n / 16, 1, 1, 128, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n);
+                else if (splits == 4)
+                    rt.launch(k_q4split_t16, n / 16, 1, 1, 64, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n);
+                else
+                    rt.launch(k_q4mm_t16, n / 64, (m + 15) / 16, 1, 64, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n);
+            } else {
+                if (splits == 8)
+                    rt.launch(k_q4split8_xmx, n / 16, 1, 1, 128, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n, 256);
+                else if (splits == 4)
+                    rt.launch(k_q4split_xmx, n / 16, 1, 1, 64, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n, 256);
+                else
+                    rt.launch(k_q4mm_xmx, n / 64, (m + 15) / 16, 1, 64, 1, 1, x8, sx, gsum, w.q4, w.sc4, w.off4, result, m, k, n, 256);
+            }
             return;
         }
         if (w.w) {
@@ -427,7 +442,8 @@ public:
         std::fprintf(stderr, "[nc-dflash2] 5 layers, block=16, selector=32, %s projections, t16=%d, split_mode=%d, "
                      "sk4=%d, sk8=%d, kv=%s, fc_gemv=%d, max_splits=%d, %.2f GiB incl. KV and scratch\n",
                      bf16 ? "BF16" : gsum ? "W4A8" : "INT8", (int)q4_t16, gsum ? split_mode : 0,
-                     k_q4split != nullptr, k_q4split8 != nullptr, kv_i8 ? "INT8" : "BF16",
+                     q4_t16 ? (k_q4split_t16 != nullptr) : (k_q4split_xmx != nullptr),
+                     q4_t16 ? (k_q4split8_t16 != nullptr) : (k_q4split8_xmx != nullptr), kv_i8 ? "INT8" : "BF16",
                      k_bf16_gemv && k_bf16_gemv_m16, split_cap,
                      (rt.alloc_device_bytes_.load() - start) / 1073741824.0);
     }

@@ -3499,7 +3499,7 @@ struct MuseGlimmerModel::Impl {
                     }
                     if (!reuse_act_i8) {
                         rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                                   x, d_xi8, d_xsc, d_xgsum, M, K);
+                                   x, d_xi8, d_xsc, d_xgsum, M, K, lin.gs);
                     }
                     if (M == 1 && K <= 32768) {
                         rt->launch(k_q4_t16_gemv_i8_bf16, ceil_div_u32(N, 16), 1, 1, 128, 1, 1,
@@ -5383,7 +5383,8 @@ struct MuseGlimmerModel::Impl {
                 if (next_mlp_i8) {
                     rt->launch(k_post_add_pre_norm_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                                d_res, d_sub_out, lw.post_attn_ln, lw.pre_ffn_ln, d_h,
-                               d_xi8, d_xsc, d_xgsum, M, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                               d_xi8, d_xsc, d_xgsum, M, D, cfg.post_norm_eps, cfg.rms_norm_eps,
+                               lw.fused_mlp_gu ? lw.mlp_gu.gs : lw.mlp_gate.gs);
                     h_i8_valid = true;
                 } else {
                     rt->launch(k_post_add_pre_norm, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -5671,7 +5672,8 @@ struct MuseGlimmerModel::Impl {
                     if (next_qkv_i8) {
                         rt->launch(k_post_add_pre_norm_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                                    d_res, d_sub_out, lw.post_ffn_ln, next_lw.input_ln, d_h,
-                                   d_xi8, d_xsc, d_xgsum, M, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                                   d_xi8, d_xsc, d_xgsum, M, D, cfg.post_norm_eps, cfg.rms_norm_eps,
+                                   next_lw.fused_qkvg ? next_lw.qkvg_proj.gs : next_lw.q_proj.gs);
                         h_i8_valid = true;
                     } else {
                         rt->launch(k_post_add_pre_norm, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -6223,7 +6225,7 @@ struct MuseGlimmerModel::Impl {
                                     !use_bf16_act && (D % 256) == 0;
                 if (use_i8) {
                     rt->launch(k_act_quant_i8, (uint32_t)n_commit, 1, 1, 256, 1, 1,
-                               df.d_ctx_h, d_xi8, d_xsc, d_xgsum, n_commit, D);
+                               df.d_ctx_h, d_xi8, d_xsc, d_xgsum, n_commit, D, df.cfg.weight_group_size);
                 }
                 for (int l = 0; l < df.cfg.num_hidden_layers; ++l) {
                     const auto& dl = df.layers[(size_t)l];
@@ -6568,7 +6570,7 @@ struct MuseGlimmerModel::Impl {
                                             !use_bf16_act && (D % 256) == 0;
                         if (use_i8) {
                             rt->launch(k_act_quant_i8, (uint32_t)B, 1, 1, 256, 1, 1,
-                                       attn_in, d_xi8, d_xsc, d_xgsum, B, D);
+                                       attn_in, d_xi8, d_xsc, d_xgsum, B, D, dl.q_proj.gs);
                         }
                         launch_linear_bf16(dl.q_proj, attn_in, df.d_q, B, -1, "df_q", use_i8);
                         bool did_kv_pair = false;
@@ -6721,7 +6723,7 @@ struct MuseGlimmerModel::Impl {
                         rt->launch((k_silu_mul_split_quant_i8_slm && B <= 16 && I <= 20480)
                                        ? k_silu_mul_split_quant_i8_slm : k_silu_mul_split_quant_i8,
                                    (uint32_t)B, 1, 1, 256, 1, 1,
-                                   df.d_mlp_g, d_xi8, d_xsc, d_xgsum, B, I);
+                                   df.d_mlp_g, d_xi8, d_xsc, d_xgsum, B, I, dl.mlp_down.gs);
                         launch_linear_bf16(dl.mlp_down, df.d_mlp_act, df.d_mlp_out, B, -1, "df_mlp_down", true);
                     } else {
                         rt->launch(k_silu_mul_split, ceil_div_u32(I, 2048), (uint32_t)B, 1, 256, 1, 1,
@@ -6733,7 +6735,7 @@ struct MuseGlimmerModel::Impl {
                                         !use_bf16_act && (D % 256) == 0;
                     if (use_i8) {
                         rt->launch(k_act_quant_i8, (uint32_t)B, 1, 1, 256, 1, 1,
-                                   mlp_in, d_xi8, d_xsc, d_xgsum, B, D);
+                                   mlp_in, d_xi8, d_xsc, d_xgsum, B, D, dl.mlp_gate.gs);
                     }
                     bool did_df_gu = false;
                     if (B <= 64 && exl3_sk.quad_enabled &&
