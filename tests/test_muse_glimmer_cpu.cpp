@@ -164,13 +164,22 @@ void test_config_parsing_and_fail_closed() {
     must_throw([&] {
         xe2::MuseGlimmerConfig::from_json_text(R"({"model_type":"llama","hidden_size":4096})");
     }, "wrong model_type");
-    // fractional_q4 unsupported group_size=128
+    // fractional_q4 accepts any power-of-two gs >= 16 (gs-dynamic); non-power-of-two fails closed
     must_throw([&] {
         const std::string bad =
-            R"({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4","group_size":128},)"
+            R"({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4","group_size":24},)"
             R"("text_config":{)" + make_valid_muse_text_body(52) + "}}";
         xe2::MuseGlimmerConfig::from_json_text(bad);
-    }, "fractional_q4 group_size=128");
+    }, "fractional_q4 group_size=24");
+    // gs=128 and gs=32 parse and carry through
+    for (int want_gs : {128, 32}) {
+        const std::string ok =
+            std::string(R"({"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4","group_size":)") +
+            std::to_string(want_gs) + R"(},"text_config":{)" + make_valid_muse_text_body(52) + "}}";
+        const auto cfg_gs = xe2::MuseGlimmerConfig::from_json_text(ok);
+        assert(cfg_gs.quant_format == xe2::MuseQuantFormat::FRACTIONAL_Q4);
+        assert(cfg_gs.weight_group_size == want_gs);
+    }
     // modelopt non-NVFP4
     must_throw([&] {
         const std::string bad =
