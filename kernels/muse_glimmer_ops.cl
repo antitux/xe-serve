@@ -4332,16 +4332,21 @@ kernel void mg_q4_gemv_2r_i8_bf16(
             }
         } else {
             // gs<256: one lane = one group. gs/16 uint4 activations, gs/16 uint4 weights.
+            // n0/n1 are adjacent columns: load scale/offset pairs as half2 (one
+            // 4-byte load instead of two 2-byte loads) to halve the strided
+            // cache-line touches on the critical path.
             const int nwt = gs >> 4;   // gs=32 -> 2
             for (int g = lane; g < G; g += 16) {
                 const size_t k_off = (size_t)g * (size_t)gs;
                 const size_t woff  = k_off >> 1;
                 const size_t goff_n = (size_t)g * (size_t)N;
                 const float gs_     = A_gsum_T[(size_t)g * (size_t)M + (size_t)m];
-                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)n0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)n0];
-                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)n1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)n1];
+                const half2 sc2    = *(const global half2*)(Wsc_T + goff_n + (size_t)n0);
+                const half2 off2   = *(const global half2*)(Woff_T + goff_n + (size_t)n0);
+                const float sc_w0   = (float)sc2.s0;
+                const float sc_off0 = sc_w0 * (float)off2.s0;
+                const float sc_w1   = (float)sc2.s1;
+                const float sc_off1 = sc_w1 * (float)off2.s1;
                 int dot0 = 0, dot1 = 0;
                 for (int c = 0; c < nwt; ++c) {
                     const uint4 av = *(const global uint4*)(arow + k_off + ((size_t)c << 4));
@@ -4418,16 +4423,21 @@ kernel void mg_q4_gemv_2r_i8_f32(
             }
         } else {
             // gs<256: one lane = one group. gs/16 uint4 activations, gs/16 uint4 weights.
+            // n0/n1 are adjacent columns: load scale/offset pairs as half2 (one
+            // 4-byte load instead of two 2-byte loads) to halve the strided
+            // cache-line touches on the critical path.
             const int nwt = gs >> 4;   // gs=32 -> 2
             for (int g = lane; g < G; g += 16) {
                 const size_t k_off = (size_t)g * (size_t)gs;
                 const size_t woff  = k_off >> 1;
                 const size_t goff_n = (size_t)g * (size_t)N;
                 const float gs_     = A_gsum_T[(size_t)g * (size_t)M + (size_t)m];
-                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)n0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)n0];
-                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)n1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)n1];
+                const half2 sc2    = *(const global half2*)(Wsc_T + goff_n + (size_t)n0);
+                const half2 off2   = *(const global half2*)(Woff_T + goff_n + (size_t)n0);
+                const float sc_w0   = (float)sc2.s0;
+                const float sc_off0 = sc_w0 * (float)off2.s0;
+                const float sc_w1   = (float)sc2.s1;
+                const float sc_off1 = sc_w1 * (float)off2.s1;
                 int dot0 = 0, dot1 = 0;
                 for (int c = 0; c < nwt; ++c) {
                     const uint4 av = *(const global uint4*)(arow + k_off + ((size_t)c << 4));
