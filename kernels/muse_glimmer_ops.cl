@@ -5173,6 +5173,38 @@ kernel void mg_q4_repack_t16(
     intel_sub_group_block_write8(out + 128, v.hi);
 }
 
+
+// W5.2g. mg_q4_scale_strip_i8: repack Wsc_T/Woff_T [G, N_full] into
+// strip-local [nc, kb_tot] layout (contiguous in kb for fixed column).
+// For gs=32, group g == kb chunk (each 32-K chunk is one group). For
+// gs=256, group g == kb chunk / 8 -- caller passes gs and the kernel
+// maps kb -> g = kb / (gs >> 5).
+// Grid: (ceil(n_cnt / 64), kb_tot, 1), Local: (64, 1, 1)
+// Each thread handles 1 column x 1 kb chunk; reads column
+// group_id(0)*64 + tid (coalesced) and writes scale_strip[col * kb_tot + kb].
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_scale_strip_i8(
+    const global half* restrict Wsc_T,
+    const global half* restrict Woff_T,
+    global half*       restrict scale_strip,
+    global half*       restrict off_strip,
+    const int n_begin, const int n_cnt, const int K, const int N_full, const int gs
+) {
+    const int tid  = (int)get_local_id(0);
+    const int col  = (int)get_group_id(0) * 64 + tid;
+    const int kb   = (int)get_group_id(1);
+    if (col >= n_cnt) return;
+    const int kb_tot = K >> 5;
+    if (kb >= kb_tot) return;
+    const int g = kb >> (mg_ilog2(gs) - 5);   // kb chunk -> group index
+    const int wcol = min(n_begin + col, N_full - 1);
+    const size_t src_off = (size_t)g * (size_t)N_full + (size_t)wcol;
+    const size_t dst_off = (size_t)col * (size_t)kb_tot + (size_t)kb;
+    scale_strip[dst_off] = Wsc_T[src_off];
+    off_strip[dst_off]   = Woff_T[src_off];
+}
+
 // W5.2f. mg_q4_strip_dequant_i8 for 16-row tiles: same Wq_strip bytes, no SLM transpose.
 // Grid: (ceil(n_cnt / 64), K / 256, 1), Local: (64, 1, 1)
 __attribute__((reqd_work_group_size(64, 1, 1)))
@@ -13676,11 +13708,12 @@ kernel void mg_dp_gemm_i8(
             c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b01, d3);
             {
                 const int g = kb;
-                const size_t goff_n = (size_t)g * (size_t)N_full;
-                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
-                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+                const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
+                const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
+                const float sc_w0   = (float)Wsc_T[soff0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
+                const float sc_w1   = (float)Wsc_T[soff1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
                 const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
                 float8 gs0, gs1, gs2, gs3;
                 if (m_full) {
@@ -13708,11 +13741,12 @@ kernel void mg_dp_gemm_i8(
             c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b11, d3);
             {
                 const int g = kb + 1;
-                const size_t goff_n = (size_t)g * (size_t)N_full;
-                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
-                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+                const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
+                const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
+                const float sc_w0   = (float)Wsc_T[soff0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
+                const float sc_w1   = (float)Wsc_T[soff1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
                 const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
                 float8 gs0, gs1, gs2, gs3;
                 if (m_full) {
@@ -13745,11 +13779,12 @@ kernel void mg_dp_gemm_i8(
             c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), w0, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), w1, d2);
             c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), w0, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), w1, d3);
             const int g = kb;
-            const size_t goff_n = (size_t)g * (size_t)N_full;
-            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
-            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
-            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
-            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+            const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
+            const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
+            const float sc_w0   = (float)Wsc_T[soff0];
+            const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
+            const float sc_w1   = (float)Wsc_T[soff1];
+            const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
             const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
             float8 gs0, gs1, gs2, gs3;
             if (m_full) {
@@ -13928,11 +13963,12 @@ kernel void mg_dp_gemm_i8_sm(
             c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b01, d3);
             {
                 const int g = kb;
-                const size_t goff_n = (size_t)g * (size_t)N_full;
-                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
-                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+                const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
+                const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
+                const float sc_w0   = (float)Wsc_T[soff0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
+                const float sc_w1   = (float)Wsc_T[soff1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
                 const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
                 float8 gs0, gs1, gs2, gs3;
                 if (m_full) {
@@ -13960,11 +13996,12 @@ kernel void mg_dp_gemm_i8_sm(
             c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b11, d3);
             {
                 const int g = kb + 1;
-                const size_t goff_n = (size_t)g * (size_t)N_full;
-                const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
-                const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+                const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
+                const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
+                const float sc_w0   = (float)Wsc_T[soff0];
+                const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
+                const float sc_w1   = (float)Wsc_T[soff1];
+                const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
                 const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
                 float8 gs0, gs1, gs2, gs3;
                 if (m_full) {
@@ -13997,11 +14034,12 @@ kernel void mg_dp_gemm_i8_sm(
             c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), w0, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), w1, d2);
             c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), w0, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), w1, d3);
             const int g = kb;
-            const size_t goff_n = (size_t)g * (size_t)N_full;
-            const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
-            const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
-            const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
-            const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+            const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
+            const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
+            const float sc_w0   = (float)Wsc_T[soff0];
+            const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
+            const float sc_w1   = (float)Wsc_T[soff1];
+            const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
             const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
             float8 gs0, gs1, gs2, gs3;
             if (m_full) {

@@ -970,6 +970,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_q4_xmx_m32_sk8_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m32_sk4_i8_f32 = nullptr;
     ze_kernel_handle_t k_q4_strip_dequant_i8 = nullptr;
+    ze_kernel_handle_t k_q4_scale_strip_i8 = nullptr;
     ze_kernel_handle_t k_q4_t16_repack = nullptr;
     ze_kernel_handle_t k_q4_t16_gemv_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_t16_xmx_m8x2_i8_bf16 = nullptr;
@@ -1338,6 +1339,8 @@ struct MuseGlimmerModel::Impl {
     int xmx_m32_max = 32;
     int xmx_splitk_override = -1; // -1: auto (ON for slots > 1 on >= 24 Xe-cores, OFF for single-slot 0-ULP exactness), 0: force off, 1: force on
     void* d_q4_strip = nullptr;    // [q4_strip_cap_bytes] VNNI INT8 weight strip scratch
+    void* d_q4_scale_strip = nullptr;  // [nc, kb_tot] half scale strip (gs<256 dp_gemm fast path)
+    void* d_q4_off_strip   = nullptr;  // [nc, kb_tot] half offset strip (gs<256 dp_gemm fast path)
     static constexpr int kMaxSkvSplits = 32;
     int skv_cap_rows = 0;
     void* d_skv_m = nullptr;       // [skv_cap_rows, hq_local, kMaxSkvSplits] float32
@@ -1433,6 +1436,7 @@ struct MuseGlimmerModel::Impl {
         k_q4_xmx_m32_sk8_i8_bf16     = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk8_i8_bf16");
         k_q4_xmx_m32_sk4_i8_f32      = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk4_i8_f32");
         k_q4_strip_dequant_i8        = rt->get_kernel(mod128, "mg_q4_strip_dequant_i8");
+        k_q4_scale_strip_i8          = rt->get_kernel(mod128, "mg_q4_scale_strip_i8");
         // Tiled single-slot INT4 path: all five kernels or none, so an older pack keeps the row-major layout.
         k_q4_t16_repack              = rt->try_get_kernel(mod128, "mg_q4_repack_t16");
         k_q4_t16_gemv_i8_bf16        = rt->try_get_kernel(mod128, "mg_q4_t16_gemv_i8_bf16");
@@ -3445,6 +3449,15 @@ struct MuseGlimmerModel::Impl {
     // muse_q4_strip_columns() picks the strip width that fills whole rounds of work-groups on this GPU.
     void launch_q4_l2strip_bf16(const MuseLinear& lin, void* x, void* y, int M, bool reuse_act) {
         if (!d_q4_strip) d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
+        if (lin.gs < 256 && !d_q4_scale_strip) {
+            // Max strip_n = q4_strip_cap_bytes / min_K (6656) rounded to 128.
+            // Allocate for the largest strip_n and largest kb_tot (K=19968).
+            const size_t max_strip_n = ((q4_strip_cap_bytes / 6656) / 128) * 128;
+            const size_t kb_tot_max = 19968 >> 5;
+            const size_t scale_bytes = max_strip_n * kb_tot_max * sizeof(uint16_t);
+            d_q4_scale_strip = rt->alloc_device(scale_bytes, 64);
+            d_q4_off_strip   = rt->alloc_device(scale_bytes, 64);
+        }
         const int K = lin.K;
         const int N = lin.N;
         if (!reuse_act) {
@@ -3466,12 +3479,22 @@ struct MuseGlimmerModel::Impl {
                 rt->launch(k_q4_strip_dequant_i8, ceil_div_u32(nc, 64), gy_dq, 1, 64, 1, 1,
                            lin.w_dev, d_q4_strip, nb, nc, K);
             }
+            if (lin.gs < 256) {
+                rt->launch(k_q4_scale_strip_i8, ceil_div_u32(nc, 64), (uint32_t)(K >> 5), 1, 64, 1, 1,
+                           lin.sc_dev, lin.off_dev, d_q4_scale_strip, d_q4_off_strip, nb, nc, K, N, lin.gs);
+            }
             if (muse_q4_strip_small_groups(M, nc, gpu_xe_cores)) {
                 rt->launch(k_dp_gemm_i8_sm, ceil_div_u32(nc, 128), ceil_div_u32(M, 64), 1, 128, 1, 1,
-                           d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb, lin.gs);
+                           d_xi8, d_xsc, d_xgsum, d_q4_strip,
+                           (lin.gs < 256) ? d_q4_scale_strip : lin.sc_dev,
+                           (lin.gs < 256) ? d_q4_off_strip : lin.off_dev,
+                           y, M, nc, K, N, nb, lin.gs);
             } else {
                 rt->launch(k_dp_gemm_i8, ceil_div_u32(nc, 128), ceil_div_u32(M, 128), 1, 256, 1, 1,
-                           d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb, lin.gs);
+                           d_xi8, d_xsc, d_xgsum, d_q4_strip,
+                           (lin.gs < 256) ? d_q4_scale_strip : lin.sc_dev,
+                           (lin.gs < 256) ? d_q4_off_strip : lin.off_dev,
+                           y, M, nc, K, N, nb, lin.gs);
             }
         }
     }
