@@ -4336,6 +4336,17 @@ kernel void mg_q4_gemv_2r_i8_bf16(
             // 4-byte load instead of two 2-byte loads) to halve the strided
             // cache-line touches on the critical path.
             const int nwt = gs >> 4;   // gs=32 -> 2
+            // Prefetch first group's av/wv.
+            const size_t k_off0 = (size_t)lane * (size_t)gs;
+            const size_t woff0  = k_off0 >> 1;
+            uint4 p_av[2];
+            uint2 p_wv0[2];
+            uint2 p_wv1[2];
+            for (int c = 0; c < nwt; ++c) {
+                p_av[c]  = *(const global uint4*)(arow + k_off0 + ((size_t)c << 4));
+                p_wv0[c] = *(const global uint2*)(wrow0 + woff0 + ((size_t)c << 3));
+                p_wv1[c] = *(const global uint2*)(wrow1 + woff0 + ((size_t)c << 3));
+            }
             for (int g = lane; g < G; g += 16) {
                 const size_t k_off = (size_t)g * (size_t)gs;
                 const size_t woff  = k_off >> 1;
@@ -4349,14 +4360,22 @@ kernel void mg_q4_gemv_2r_i8_bf16(
                 const float sc_off1 = sc_w1 * (float)off2.s1;
                 int dot0 = 0, dot1 = 0;
                 for (int c = 0; c < nwt; ++c) {
-                    const uint4 av = *(const global uint4*)(arow + k_off + ((size_t)c << 4));
-                    const uint2 wv0 = *(const global uint2*)(wrow0 + woff + ((size_t)c << 3));
-                    const uint2 wv1 = *(const global uint2*)(wrow1 + woff + ((size_t)c << 3));
-                    dot0 += mg_dp4a_q4_i8x16(av, wv0);
-                    dot1 += mg_dp4a_q4_i8x16(av, wv1);
+                    dot0 += mg_dp4a_q4_i8x16(p_av[c], p_wv0[c]);
+                    dot1 += mg_dp4a_q4_i8x16(p_av[c], p_wv1[c]);
                 }
                 acc0 = fma((float)dot0 * sc_w0, sa, fma(gs_, sc_off0, acc0));
                 acc1 = fma((float)dot1 * sc_w1, sa, fma(gs_, sc_off1, acc1));
+                // Prefetch next group's av/wv.
+                const int g_next = g + 16;
+                if (g_next < G) {
+                    const size_t k_off_n = (size_t)g_next * (size_t)gs;
+                    const size_t woff_n  = k_off_n >> 1;
+                    for (int c = 0; c < nwt; ++c) {
+                        p_av[c]  = *(const global uint4*)(arow + k_off_n + ((size_t)c << 4));
+                        p_wv0[c] = *(const global uint2*)(wrow0 + woff_n + ((size_t)c << 3));
+                        p_wv1[c] = *(const global uint2*)(wrow1 + woff_n + ((size_t)c << 3));
+                    }
+                }
             }
             // Each lane handled a different subset of groups; reduce across
             // the subgroup before lane 0 writes (gs==256 branch already
@@ -4427,6 +4446,17 @@ kernel void mg_q4_gemv_2r_i8_f32(
             // 4-byte load instead of two 2-byte loads) to halve the strided
             // cache-line touches on the critical path.
             const int nwt = gs >> 4;   // gs=32 -> 2
+            // Prefetch first group's av/wv.
+            const size_t k_off0 = (size_t)lane * (size_t)gs;
+            const size_t woff0  = k_off0 >> 1;
+            uint4 p_av[2];
+            uint2 p_wv0[2];
+            uint2 p_wv1[2];
+            for (int c = 0; c < nwt; ++c) {
+                p_av[c]  = *(const global uint4*)(arow + k_off0 + ((size_t)c << 4));
+                p_wv0[c] = *(const global uint2*)(wrow0 + woff0 + ((size_t)c << 3));
+                p_wv1[c] = *(const global uint2*)(wrow1 + woff0 + ((size_t)c << 3));
+            }
             for (int g = lane; g < G; g += 16) {
                 const size_t k_off = (size_t)g * (size_t)gs;
                 const size_t woff  = k_off >> 1;
@@ -4440,14 +4470,22 @@ kernel void mg_q4_gemv_2r_i8_f32(
                 const float sc_off1 = sc_w1 * (float)off2.s1;
                 int dot0 = 0, dot1 = 0;
                 for (int c = 0; c < nwt; ++c) {
-                    const uint4 av = *(const global uint4*)(arow + k_off + ((size_t)c << 4));
-                    const uint2 wv0 = *(const global uint2*)(wrow0 + woff + ((size_t)c << 3));
-                    const uint2 wv1 = *(const global uint2*)(wrow1 + woff + ((size_t)c << 3));
-                    dot0 += mg_dp4a_q4_i8x16(av, wv0);
-                    dot1 += mg_dp4a_q4_i8x16(av, wv1);
+                    dot0 += mg_dp4a_q4_i8x16(p_av[c], p_wv0[c]);
+                    dot1 += mg_dp4a_q4_i8x16(p_av[c], p_wv1[c]);
                 }
                 acc0 = fma((float)dot0 * sc_w0, sa, fma(gs_, sc_off0, acc0));
                 acc1 = fma((float)dot1 * sc_w1, sa, fma(gs_, sc_off1, acc1));
+                // Prefetch next group's av/wv.
+                const int g_next = g + 16;
+                if (g_next < G) {
+                    const size_t k_off_n = (size_t)g_next * (size_t)gs;
+                    const size_t woff_n  = k_off_n >> 1;
+                    for (int c = 0; c < nwt; ++c) {
+                        p_av[c]  = *(const global uint4*)(arow + k_off_n + ((size_t)c << 4));
+                        p_wv0[c] = *(const global uint2*)(wrow0 + woff_n + ((size_t)c << 3));
+                        p_wv1[c] = *(const global uint2*)(wrow1 + woff_n + ((size_t)c << 3));
+                    }
+                }
             }
             // Each lane handled a different subset of groups; reduce across
             // the subgroup before lane 0 writes (gs==256 branch already
