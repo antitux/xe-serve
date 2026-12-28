@@ -970,6 +970,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_q4_xmx_m32_sk8_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m32_sk4_i8_f32 = nullptr;
     ze_kernel_handle_t k_q4_strip_dequant_i8 = nullptr;
+    ze_kernel_handle_t k_q4_strip_dequant_bf16 = nullptr;
     ze_kernel_handle_t k_q4_scale_strip_i8 = nullptr;
     ze_kernel_handle_t k_q4_t16_repack = nullptr;
     ze_kernel_handle_t k_q4_t16_gemv_i8_bf16 = nullptr;
@@ -1435,6 +1436,7 @@ struct MuseGlimmerModel::Impl {
         k_q4_xmx_m32_sk8_i8_bf16     = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk8_i8_bf16");
         k_q4_xmx_m32_sk4_i8_f32      = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk4_i8_f32");
         k_q4_strip_dequant_i8        = rt->get_kernel(mod128, "mg_q4_strip_dequant_i8");
+        k_q4_strip_dequant_bf16      = rt->get_kernel(mod256, "mg_q4_strip_dequant_bf16");
         k_q4_scale_strip_i8          = rt->get_kernel(mod128, "mg_q4_scale_strip_i8");
         // Tiled single-slot INT4 path: all five kernels or none, so an older pack keeps the row-major layout.
         k_q4_t16_repack              = rt->try_get_kernel(mod128, "mg_q4_repack_t16");
@@ -3522,6 +3524,34 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
+    // L2-Strip Dequant-Once helper for FRACTIONAL_Q4 gs=32 BF16 XMX (M > xmx_m32_max).
+    // Dequantizes each strip once into the NVFP4 [nt][kb][128] bf16 layout, then
+    // mg_nvfp4_dp_gemm_bf16/_sm does pure bf16 MADs: no per-group rescale, no
+    // per-row dequant ALU. Reuses d_q4_strip (zero extra VRAM).
+    void launch_q4_l2strip_bf16_gemm(const MuseLinear& lin, void* x, void* y, int M) {
+        if (!d_q4_strip) d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
+        const int K = lin.K;
+        const int N = lin.N;
+        const size_t a_panel_bytes = (size_t)std::min(M, 512) * (size_t)K * sizeof(uint16_t);
+        const size_t avail = (q4_l2_target_bytes > a_panel_bytes) ? (q4_l2_target_bytes - a_panel_bytes) : q4_strip_min_bytes;
+        const size_t strip_budget = std::max(q4_strip_min_bytes, std::min(q4_strip_cap_bytes, avail));
+        int strip_n = (int)(strip_budget / ((size_t)K * sizeof(uint16_t)));
+        strip_n = std::max(128, (strip_n / 128) * 128);
+        const uint32_t gy_dq = (uint32_t)(K / 128);
+        for (int nb = 0; nb < N; nb += strip_n) {
+            const int nc = std::min(strip_n, N - nb);
+            rt->launch(k_q4_strip_dequant_bf16, ceil_div_u32(nc, 64), gy_dq, 1, 64, 1, 1,
+                       lin.w_dev, lin.sc_dev, lin.off_dev, d_q4_strip, nb, nc, K, N);
+            if (M <= 768 && nc <= 768) {
+                rt->launch(k_nvfp4_dp_gemm_bf16_sm, ceil_div_u32(nc, 128), ceil_div_u32(M, 64), 1, 128, 1, 1,
+                           x, d_q4_strip, y, M, nc, K, N, nb);
+            } else {
+                rt->launch(k_nvfp4_dp_gemm_bf16, ceil_div_u32(nc, 128), ceil_div_u32(M, 128), 1, 256, 1, 1,
+                           x, d_q4_strip, y, M, nc, K, N, nb);
+            }
+        }
+    }
+
     // Dispatch linear projection y[M, N] = x[M, K] @ W[N, K]^T -> BF16.
     // Unified 0-ULP ndiff=0 exact QAT INT8 path for FRACTIONAL_Q4 (K % 256 == 0, N % 16 == 0):
     //   M == 1   -> mg_q4_gemv_2r_i8_bf16 (2 rows/SG, ~95-98% MBU, exact int32 group dot)
@@ -3596,11 +3626,11 @@ struct MuseGlimmerModel::Impl {
                             rt->launch(k_m32, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
                                        d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
                     } else if (lin.gs < 256) {
-                        // gs<256 prefill: bf16-act XMX GEMM beats the i8 dp_gemm
-                        // (per-group rescale every 32 K). Reads raw bf16 x, so
-                        // any prepped d_xi8 quantization is ignored here.
-                        rt->launch(k_q4_gemm_xmx_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
-                                   x, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
+                        // gs<256 prefill: strip-dequant-once bf16 XMX beats the
+                        // i8 dp_gemm (per-group rescale every 32 K) and the
+                        // per-row dequant of mg_q4_gemm_xmx_bf16. Reads raw
+                        // bf16 x, so any prepped d_xi8 quantization is ignored.
+                        launch_q4_l2strip_bf16_gemm(lin, x, y, M);
                     } else {
                         launch_q4_l2strip_bf16(lin, x, y, M, reuse_act_i8);
                     }

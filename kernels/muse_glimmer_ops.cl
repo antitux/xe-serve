@@ -5812,6 +5812,7 @@ kernel void mg_q4_strip_dequant_i8(
     }
 }
 
+
 // ============================================================================================================
 // Vision Encoder Kernels (128-GRF, 0 B spill on bmg_g21 / bmg_g31): Muse Glimmer 1.5 ViT-G/14 (50L, D=1536, H=16)
 // ============================================================================================================
@@ -11614,6 +11615,81 @@ inline uint4 mg_q4_u32_to_bf16x8(uint u, float sc, float bias) {
     const uint p3 = (uint)mg_f2bf(fma((float)((u >> 24) & 15u), sc, bias))
                   | ((uint)mg_f2bf(fma((float)((u >> 28) & 15u), sc, bias)) << 16);
     return (uint4)(p0, p1, p2, p3);
+}
+
+// Q4 BF16 strip dequant (gs=32): same [nt][kb][128] uint layout as mg_nvfp4_strip_dequant_bf16
+// (kb = 16-K chunks, kb_tot = K >> 4), so mg_nvfp4_dp_gemm_bf16/_sm can consume it directly.
+// 128-K super-groups hold 4 q4 groups of 32 K; sub-blocks 2b/2b+1 share group b's scale.
+// Scales/offsets are transposed [G, N] (Wsc_T/Woff_T). Grid: (ceil(nc/64), K/128, 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_strip_dequant_bf16(
+    const global uchar* restrict Wp,
+    const global half*  restrict Wsc_T,
+    const global half*  restrict Woff_T,
+    global uint*        restrict W_strip,
+    const int n_begin, const int n_cnt, const int K, const int N
+) {
+    const int sg     = (int)get_sub_group_id();       // 0..3
+    const int lane   = (int)get_sub_group_local_id(); // 0..15
+    const int nt     = (int)get_group_id(0) * 4 + sg;
+    const int nt_tot = n_cnt >> 4;
+    if (nt >= nt_tot) return;
+
+    const int G      = K >> 7;
+    const int K2     = K >> 1;
+    const int kb_tot = K >> 4;
+    const int n0     = n_begin + nt * 16;
+    const int blk_l  = lane >> 1;        // 0..7 (8 sub-blocks of 16 K per 128-K super-group)
+    const int grp    = blk_l >> 1;       // 0..3 (32-K q4 groups)
+    const int p0     = (lane & 1) << 2;  // 0 or 4
+    const int g_step = (int)get_num_groups(1);
+
+    global uint* wt = W_strip + (long)nt * (long)kb_tot * 128L;
+    local uint s_T[4][8][8][17];
+
+    for (int g = (int)get_group_id(1); g < G; g += g_step) {
+        const size_t ku = ((size_t)g << 4) + (size_t)lane;
+        const size_t gbase = ((size_t)g << 2) + (size_t)grp;
+        #pragma unroll 1
+        for (int r = 0; r < 16; r += 4) {
+            const uint w0 = ((const global uint*)(Wp + (size_t)(n0 + r + 0) * (size_t)K2))[ku];
+            const uint w1 = ((const global uint*)(Wp + (size_t)(n0 + r + 1) * (size_t)K2))[ku];
+            const uint w2 = ((const global uint*)(Wp + (size_t)(n0 + r + 2) * (size_t)K2))[ku];
+            const uint w3 = ((const global uint*)(Wp + (size_t)(n0 + r + 3) * (size_t)K2))[ku];
+            const float sc0 = (float)Wsc_T[gbase * (size_t)N + (size_t)(n0 + r + 0)];
+            const float sc1 = (float)Wsc_T[gbase * (size_t)N + (size_t)(n0 + r + 1)];
+            const float sc2 = (float)Wsc_T[gbase * (size_t)N + (size_t)(n0 + r + 2)];
+            const float sc3 = (float)Wsc_T[gbase * (size_t)N + (size_t)(n0 + r + 3)];
+            const float b0 = (float)Woff_T[gbase * (size_t)N + (size_t)(n0 + r + 0)] * sc0;
+            const float b1 = (float)Woff_T[gbase * (size_t)N + (size_t)(n0 + r + 1)] * sc1;
+            const float b2 = (float)Woff_T[gbase * (size_t)N + (size_t)(n0 + r + 2)] * sc2;
+            const float b3 = (float)Woff_T[gbase * (size_t)N + (size_t)(n0 + r + 3)] * sc3;
+            const uint4 q0 = mg_q4_u32_to_bf16x8(w0, sc0, b0);
+            const uint4 q1 = mg_q4_u32_to_bf16x8(w1, sc1, b1);
+            const uint4 q2 = mg_q4_u32_to_bf16x8(w2, sc2, b2);
+            const uint4 q3 = mg_q4_u32_to_bf16x8(w3, sc3, b3);
+            s_T[sg][blk_l][p0 + 0][r + 0] = q0.x; s_T[sg][blk_l][p0 + 1][r + 0] = q0.y;
+            s_T[sg][blk_l][p0 + 2][r + 0] = q0.z; s_T[sg][blk_l][p0 + 3][r + 0] = q0.w;
+            s_T[sg][blk_l][p0 + 0][r + 1] = q1.x; s_T[sg][blk_l][p0 + 1][r + 1] = q1.y;
+            s_T[sg][blk_l][p0 + 2][r + 1] = q1.z; s_T[sg][blk_l][p0 + 3][r + 1] = q1.w;
+            s_T[sg][blk_l][p0 + 0][r + 2] = q2.x; s_T[sg][blk_l][p0 + 1][r + 2] = q2.y;
+            s_T[sg][blk_l][p0 + 2][r + 2] = q2.z; s_T[sg][blk_l][p0 + 3][r + 2] = q2.w;
+            s_T[sg][blk_l][p0 + 0][r + 3] = q3.x; s_T[sg][blk_l][p0 + 1][r + 3] = q3.y;
+            s_T[sg][blk_l][p0 + 2][r + 3] = q3.z; s_T[sg][blk_l][p0 + 3][r + 3] = q3.w;
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        const int kb_base = g << 3;
+        #pragma unroll 1
+        for (int b = 0; b < 8; ++b) {
+            global uint* dst = wt + (long)(kb_base + b) * 128L;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                dst[p * 16 + lane] = s_T[sg][b][p][lane];
+            }
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    }
 }
 
 // 23. Xe2 XMX BF16 DPAS fractional_q4 (gs=256) GEMM -> BF16 (32M x 64N/WG, 4 SGs, transposed Wsc_T/Woff_T [G, N]).
