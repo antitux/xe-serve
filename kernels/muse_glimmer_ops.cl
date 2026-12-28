@@ -5187,8 +5187,7 @@ __attribute__((intel_reqd_sub_group_size(MG_SG)))
 kernel void mg_q4_scale_strip_i8(
     const global half* restrict Wsc_T,
     const global half* restrict Woff_T,
-    global half*       restrict scale_strip,
-    global half*       restrict off_strip,
+    global float2*     restrict scale_strip,
     const int n_begin, const int n_cnt, const int K, const int N_full, const int gs
 ) {
     const int tid  = (int)get_local_id(0);
@@ -5201,8 +5200,8 @@ kernel void mg_q4_scale_strip_i8(
     const int wcol = min(n_begin + col, N_full - 1);
     const size_t src_off = (size_t)g * (size_t)N_full + (size_t)wcol;
     const size_t dst_off = (size_t)col * (size_t)kb_tot + (size_t)kb;
-    scale_strip[dst_off] = Wsc_T[src_off];
-    off_strip[dst_off]   = Woff_T[src_off];
+    const float sc = (float)Wsc_T[src_off];
+    scale_strip[dst_off] = (float2)(sc, sc * (float)Woff_T[src_off]);
 }
 
 // W5.2f. mg_q4_strip_dequant_i8 for 16-row tiles: same Wq_strip bytes, no SLM transpose.
@@ -13710,10 +13709,10 @@ kernel void mg_dp_gemm_i8(
                 const int g = kb;
                 const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
                 const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
-                const float sc_w0   = (float)Wsc_T[soff0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
-                const float sc_w1   = (float)Wsc_T[soff1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
+                const float2 s0 = ((const global float2*)Wsc_T)[soff0];
+                const float2 s1 = ((const global float2*)Wsc_T)[soff1];
+                const float sc_w0 = s0.x, sc_off0 = s0.y;
+                const float sc_w1 = s1.x, sc_off1 = s1.y;
                 const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
                 float8 gs0, gs1, gs2, gs3;
                 if (m_full) {
@@ -13743,10 +13742,10 @@ kernel void mg_dp_gemm_i8(
                 const int g = kb + 1;
                 const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
                 const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
-                const float sc_w0   = (float)Wsc_T[soff0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
-                const float sc_w1   = (float)Wsc_T[soff1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
+                const float2 s0 = ((const global float2*)Wsc_T)[soff0];
+                const float2 s1 = ((const global float2*)Wsc_T)[soff1];
+                const float sc_w0 = s0.x, sc_off0 = s0.y;
+                const float sc_w1 = s1.x, sc_off1 = s1.y;
                 const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
                 float8 gs0, gs1, gs2, gs3;
                 if (m_full) {
@@ -13781,10 +13780,10 @@ kernel void mg_dp_gemm_i8(
             const int g = kb;
             const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
             const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
-            const float sc_w0   = (float)Wsc_T[soff0];
-            const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
-            const float sc_w1   = (float)Wsc_T[soff1];
-            const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
+            const float2 s0 = ((const global float2*)Wsc_T)[soff0];
+            const float2 s1 = ((const global float2*)Wsc_T)[soff1];
+            const float sc_w0 = s0.x, sc_off0 = s0.y;
+            const float sc_w1 = s1.x, sc_off1 = s1.y;
             const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
             float8 gs0, gs1, gs2, gs3;
             if (m_full) {
@@ -13965,10 +13964,10 @@ kernel void mg_dp_gemm_i8_sm(
                 const int g = kb;
                 const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
                 const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
-                const float sc_w0   = (float)Wsc_T[soff0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
-                const float sc_w1   = (float)Wsc_T[soff1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
+                const float2 s0 = ((const global float2*)Wsc_T)[soff0];
+                const float2 s1 = ((const global float2*)Wsc_T)[soff1];
+                const float sc_w0 = s0.x, sc_off0 = s0.y;
+                const float sc_w1 = s1.x, sc_off1 = s1.y;
                 const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
                 float8 gs0, gs1, gs2, gs3;
                 if (m_full) {
@@ -13998,10 +13997,10 @@ kernel void mg_dp_gemm_i8_sm(
                 const int g = kb + 1;
                 const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
                 const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
-                const float sc_w0   = (float)Wsc_T[soff0];
-                const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
-                const float sc_w1   = (float)Wsc_T[soff1];
-                const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
+                const float2 s0 = ((const global float2*)Wsc_T)[soff0];
+                const float2 s1 = ((const global float2*)Wsc_T)[soff1];
+                const float sc_w0 = s0.x, sc_off0 = s0.y;
+                const float sc_w1 = s1.x, sc_off1 = s1.y;
                 const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
                 float8 gs0, gs1, gs2, gs3;
                 if (m_full) {
@@ -14036,10 +14035,10 @@ kernel void mg_dp_gemm_i8_sm(
             const int g = kb;
             const size_t soff0 = (size_t)(wcol0 - n_begin) * (size_t)kb_tot + (size_t)g;
             const size_t soff1 = (size_t)(wcol1 - n_begin) * (size_t)kb_tot + (size_t)g;
-            const float sc_w0   = (float)Wsc_T[soff0];
-            const float sc_off0 = sc_w0 * (float)Woff_T[soff0];
-            const float sc_w1   = (float)Wsc_T[soff1];
-            const float sc_off1 = sc_w1 * (float)Woff_T[soff1];
+            const float2 s0 = ((const global float2*)Wsc_T)[soff0];
+            const float2 s1 = ((const global float2*)Wsc_T)[soff1];
+            const float sc_w0 = s0.x, sc_off0 = s0.y;
+            const float sc_w1 = s1.x, sc_off1 = s1.y;
             const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
             float8 gs0, gs1, gs2, gs3;
             if (m_full) {

@@ -1339,8 +1339,7 @@ struct MuseGlimmerModel::Impl {
     int xmx_m32_max = 32;
     int xmx_splitk_override = -1; // -1: auto (ON for slots > 1 on >= 24 Xe-cores, OFF for single-slot 0-ULP exactness), 0: force off, 1: force on
     void* d_q4_strip = nullptr;    // [q4_strip_cap_bytes] VNNI INT8 weight strip scratch
-    void* d_q4_scale_strip = nullptr;  // [nc, kb_tot] half scale strip (gs<256 dp_gemm fast path)
-    void* d_q4_off_strip   = nullptr;  // [nc, kb_tot] half offset strip (gs<256 dp_gemm fast path)
+    void* d_q4_scale_strip = nullptr;  // [nc, kb_tot] float2 (scale, scale*offset) strip (gs<256 dp_gemm fast path)
     static constexpr int kMaxSkvSplits = 32;
     int skv_cap_rows = 0;
     void* d_skv_m = nullptr;       // [skv_cap_rows, hq_local, kMaxSkvSplits] float32
@@ -3454,9 +3453,8 @@ struct MuseGlimmerModel::Impl {
             // Allocate for the largest strip_n and largest kb_tot (K=19968).
             const size_t max_strip_n = ((q4_strip_cap_bytes / 6656) / 128) * 128;
             const size_t kb_tot_max = 19968 >> 5;
-            const size_t scale_bytes = max_strip_n * kb_tot_max * sizeof(uint16_t);
+            const size_t scale_bytes = max_strip_n * kb_tot_max * 2 * sizeof(float);
             d_q4_scale_strip = rt->alloc_device(scale_bytes, 64);
-            d_q4_off_strip   = rt->alloc_device(scale_bytes, 64);
         }
         const int K = lin.K;
         const int N = lin.N;
@@ -3481,19 +3479,19 @@ struct MuseGlimmerModel::Impl {
             }
             if (lin.gs < 256) {
                 rt->launch(k_q4_scale_strip_i8, ceil_div_u32(nc, 64), (uint32_t)(K >> 5), 1, 64, 1, 1,
-                           lin.sc_dev, lin.off_dev, d_q4_scale_strip, d_q4_off_strip, nb, nc, K, N, lin.gs);
+                           lin.sc_dev, lin.off_dev, d_q4_scale_strip, nb, nc, K, N, lin.gs);
             }
             if (muse_q4_strip_small_groups(M, nc, gpu_xe_cores)) {
                 rt->launch(k_dp_gemm_i8_sm, ceil_div_u32(nc, 128), ceil_div_u32(M, 64), 1, 128, 1, 1,
                            d_xi8, d_xsc, d_xgsum, d_q4_strip,
                            (lin.gs < 256) ? d_q4_scale_strip : lin.sc_dev,
-                           (lin.gs < 256) ? d_q4_off_strip : lin.off_dev,
+                           (lin.gs < 256) ? d_q4_scale_strip : lin.off_dev,
                            y, M, nc, K, N, nb, lin.gs);
             } else {
                 rt->launch(k_dp_gemm_i8, ceil_div_u32(nc, 128), ceil_div_u32(M, 128), 1, 256, 1, 1,
                            d_xi8, d_xsc, d_xgsum, d_q4_strip,
                            (lin.gs < 256) ? d_q4_scale_strip : lin.sc_dev,
-                           (lin.gs < 256) ? d_q4_off_strip : lin.off_dev,
+                           (lin.gs < 256) ? d_q4_scale_strip : lin.off_dev,
                            y, M, nc, K, N, nb, lin.gs);
             }
         }
