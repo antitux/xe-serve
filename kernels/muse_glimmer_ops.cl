@@ -11617,6 +11617,12 @@ inline uint4 mg_q4_u32_to_bf16x8(uint u, float sc, float bias) {
     return (uint4)(p0, p1, p2, p3);
 }
 
+inline uint4 mg_q4_u32_to_bf16x8_vec(uint u, float sc, float bias) {
+    const float8 q = mg_unpack_q4_u32_f8(u);
+    const float8 r = fma(q, (float8)(sc), (float8)(bias));
+    return mg_pack_bf16_8(r);
+}
+
 // Q4 BF16 strip dequant (gs=32): same [nt][kb][128] uint layout as mg_nvfp4_strip_dequant_bf16
 // (kb = 16-K chunks, kb_tot = K >> 4), so mg_nvfp4_dp_gemm_bf16/_sm can consume it directly.
 // 128-K super-groups hold 4 q4 groups of 32 K; sub-blocks 2b/2b+1 share group b's scale.
@@ -11665,10 +11671,10 @@ kernel void mg_q4_strip_dequant_bf16(
             const float b1 = (float)Woff_T[gbase * (size_t)N + (size_t)(n0 + r + 1)] * sc1;
             const float b2 = (float)Woff_T[gbase * (size_t)N + (size_t)(n0 + r + 2)] * sc2;
             const float b3 = (float)Woff_T[gbase * (size_t)N + (size_t)(n0 + r + 3)] * sc3;
-            const uint4 q0 = mg_q4_u32_to_bf16x8(w0, sc0, b0);
-            const uint4 q1 = mg_q4_u32_to_bf16x8(w1, sc1, b1);
-            const uint4 q2 = mg_q4_u32_to_bf16x8(w2, sc2, b2);
-            const uint4 q3 = mg_q4_u32_to_bf16x8(w3, sc3, b3);
+            const uint4 q0 = mg_q4_u32_to_bf16x8_vec(w0, sc0, b0);
+            const uint4 q1 = mg_q4_u32_to_bf16x8_vec(w1, sc1, b1);
+            const uint4 q2 = mg_q4_u32_to_bf16x8_vec(w2, sc2, b2);
+            const uint4 q3 = mg_q4_u32_to_bf16x8_vec(w3, sc3, b3);
             s_T[sg][blk_l][p0 + 0][r + 0] = q0.x; s_T[sg][blk_l][p0 + 1][r + 0] = q0.y;
             s_T[sg][blk_l][p0 + 2][r + 0] = q0.z; s_T[sg][blk_l][p0 + 3][r + 0] = q0.w;
             s_T[sg][blk_l][p0 + 0][r + 1] = q1.x; s_T[sg][blk_l][p0 + 1][r + 1] = q1.y;
