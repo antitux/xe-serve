@@ -3537,6 +3537,7 @@ struct MuseGlimmerModel::Impl {
         const size_t strip_budget = std::max(q4_strip_min_bytes, std::min(q4_strip_cap_bytes, avail));
         int strip_n = (int)(strip_budget / ((size_t)K * sizeof(uint16_t)));
         strip_n = std::max(128, (strip_n / 128) * 128);
+        if (M <= 768) strip_n = std::min(strip_n, 1024);
         const uint32_t gy_dq = (uint32_t)(K / 128);
         for (int nb = 0; nb < N; nb += strip_n) {
             const int nc = std::min(strip_n, N - nb);
