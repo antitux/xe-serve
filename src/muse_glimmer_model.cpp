@@ -3595,6 +3595,12 @@ struct MuseGlimmerModel::Impl {
                             ze_kernel_handle_t k_m32 = (lin.gs == 32) ? k_q4_xmx_m32_i8_bf16_g32 : (lin.gs == 64) ? k_q4_xmx_m32_i8_bf16_g64 : (lin.gs == 128) ? k_q4_xmx_m32_i8_bf16_g128 : k_q4_xmx_m32_i8_bf16_g256;
                             rt->launch(k_m32, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
                                        d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                    } else if (lin.gs < 256) {
+                        // gs<256 prefill: bf16-act XMX GEMM beats the i8 dp_gemm
+                        // (per-group rescale every 32 K). Reads raw bf16 x, so
+                        // any prepped d_xi8 quantization is ignored here.
+                        rt->launch(k_q4_gemm_xmx_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
+                                   x, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N, lin.gs);
                     } else {
                         launch_q4_l2strip_bf16(lin, x, y, M, reuse_act_i8);
                     }
@@ -4808,7 +4814,7 @@ struct MuseGlimmerModel::Impl {
                 exl3_qkvg_rot_ready = false;
                 if (!did_quad_qkvg) {
                     const bool share_qkvg = (lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
-                                            !use_bf16_act && i8_gs_ok(lw.q_proj.gs, D);
+                                            !use_bf16_act && (M <= 32 || lw.q_proj.gs == 256) && i8_gs_ok(lw.q_proj.gs, D);
                     const bool try_qg_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
                                              lw.q_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
                                              lw.gate_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
@@ -5288,7 +5294,7 @@ struct MuseGlimmerModel::Impl {
                 }
             }
             // 4. Sigmoid output gate + o_proj + optional TP2 AllReduce + sandwich norm (fused on TP=2 P2P!)
-            const bool next_mlp_i8 = !use_xmx_bf16 && !use_bf16_act && (inter_local % 16) == 0 &&
+            const bool next_mlp_i8 = !use_xmx_bf16 && !use_bf16_act && (M <= 32 || (lw.fused_mlp_gu ? lw.mlp_gu.gs : lw.mlp_gate.gs) == 256) && (inter_local % 16) == 0 &&
                 (lw.fused_mlp_gu ? (lw.mlp_gu.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(lw.mlp_gu.gs, D))
                                  : (lw.mlp_gate.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(lw.mlp_gate.gs, D) &&
                                     lw.mlp_up.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(lw.mlp_up.gs, D)));
@@ -5445,7 +5451,7 @@ struct MuseGlimmerModel::Impl {
             // 6. SwiGLU MLP: load-time fused [mlp_gate | mlp_up] + fused split-SwiGLU+act_quant -> mlp_down (0-ULP ndiff=0!)
             int mlp_ar_rc = 0;
             const bool has_next_layer = (idx + 1 < layers.size());
-            const bool next_qkv_i8 = has_next_layer && !use_xmx_bf16 && !use_bf16_act &&
+            const bool next_qkv_i8 = has_next_layer && !use_xmx_bf16 && !use_bf16_act && (M <= 32 || (layers[idx + 1].fused_qkvg ? layers[idx + 1].qkvg_proj.gs : layers[idx + 1].q_proj.gs) == 256) &&
                 (layers[idx + 1].fused_qkvg
                      ? (layers[idx + 1].qkvg_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(layers[idx + 1].qkvg_proj.gs, D) && (layers[idx + 1].qkvg_proj.N % 16) == 0)
                      : (layers[idx + 1].q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4 && i8_gs_ok(layers[idx + 1].q_proj.gs, D) && (layers[idx + 1].q_proj.N % 16) == 0));
@@ -5469,7 +5475,7 @@ struct MuseGlimmerModel::Impl {
                     launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpUpProj)],   d_h, d_mlp_g, M, 2 * inter_local, inter_local, lw.lora_scale);
                 }
                 h_i8_valid = false;
-                const bool down_q4_i8 = !use_xmx_bf16 && !use_bf16_act &&
+                const bool down_q4_i8 = !use_xmx_bf16 && !use_bf16_act && (M <= 32 || lw.mlp_down.gs == 256) &&
                                         lw.mlp_down.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
                                         i8_gs_ok(lw.mlp_down.gs, inter_local) && (D % 16) == 0 &&
                                         !(lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)].active());
