@@ -3543,7 +3543,7 @@ struct MuseGlimmerModel::Impl {
             const int nc = std::min(strip_n, N - nb);
             rt->launch(k_q4_strip_dequant_bf16, ceil_div_u32(nc, 64), gy_dq, 1, 64, 1, 1,
                        lin.w_dev, lin.sc_dev, lin.off_dev, d_q4_strip, nb, nc, K, N);
-            if (M <= 768 && nc <= 768) {
+            if (M <= 1024 && nc <= 1024) {
                 rt->launch(k_nvfp4_dp_gemm_bf16_sm, ceil_div_u32(nc, 128), ceil_div_u32(M, 64), 1, 128, 1, 1,
                            x, d_q4_strip, y, M, nc, K, N, nb);
             } else {
