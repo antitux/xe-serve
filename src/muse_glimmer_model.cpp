@@ -4360,7 +4360,7 @@ struct MuseGlimmerModel::Impl {
         const auto df_rtn_t0 = std::chrono::steady_clock::now();
         auto load_df_heavy = [&](const std::string& base, int full_n, int full_k,
                                  int n_off = 0, int n_len = -1, int k_off = 0, int k_len = -1,
-                                 int qgs = df.cfg.weight_group_size) -> MuseLinear {
+                                 int qgs) -> MuseLinear {
             if (n_len < 0) n_len = full_n;
             if (k_len < 0) k_len = full_k;
             if (quantize_bf16) {
@@ -4397,7 +4397,7 @@ struct MuseGlimmerModel::Impl {
 
         const std::string fc_base = resolve_base({"fc", "model.fc", "encoder.fc"});
 
-        df.fc = load_df_heavy(fc_base, D, n_taps * D);
+        df.fc = load_df_heavy(fc_base, D, n_taps * D, 0, -1, 0, -1, df.cfg.weight_group_size);
         tile_q4_linears({&df.fc});
 
         const TensorView* tv_hn = find_any_tensor(st, {"hidden_norm.weight", "model.hidden_norm.weight", "encoder.output_norm_enc.weight"});
@@ -4434,7 +4434,7 @@ struct MuseGlimmerModel::Impl {
                 weight_vram_bytes += 2ULL * (size_t)df.cfg.conv_kernel_size * (size_t)D * sizeof(uint16_t);
                 dl.attn_conv.kernel_proj = load_muse_linear(*rt, st, stream, lp + "attention_conv.kernel_projection",
                                                             df.cfg.quant_format, conv_out, D, 0, conv_out, 0, D, weight_vram_bytes, df_ec,
-                                                            true, false, df_qgs);
+                                                            true, false, df.cfg.weight_group_size);
             }
             if (const TensorView* tv_mb = find_any_tensor(st, {lp + "mlp_conv.base_kernel"})) {
                 dl.mlp_conv.present = true;
@@ -4442,25 +4442,25 @@ struct MuseGlimmerModel::Impl {
                 weight_vram_bytes += 2ULL * (size_t)df.cfg.conv_kernel_size * (size_t)D * sizeof(uint16_t);
                 dl.mlp_conv.kernel_proj = load_muse_linear(*rt, st, stream, lp + "mlp_conv.kernel_projection",
                                                            df.cfg.quant_format, conv_out, D, 0, conv_out, 0, D, weight_vram_bytes, df_ec,
-                                                           true, false, df_qgs);
+                                                           true, false, df.cfg.weight_group_size);
             }
 
             if (st.has(lp + "self_attn.q_proj.weight") || st.has(lp + "self_attn.q_proj.weight_packed") ||
                 st.has(lp + "self_attn.q_proj.trellis") || st.has(lp + "self_attn.q_proj.qweight")) {
                 dl.fused_qkv = false;
 
-                dl.q_proj = load_df_heavy(lp + "self_attn.q_proj", Hq * HD, D, df_q_off, df.hq_local * HD, 0, D);
-                dl.k_proj = load_df_heavy(lp + "self_attn.k_proj", Hkv * HD, D, df_kv_off, df.hkv_local * HD, 0, D);
-                dl.v_proj = load_df_heavy(lp + "self_attn.v_proj", Hkv * HD, D, df_kv_off, df.hkv_local * HD, 0, D);
+                dl.q_proj = load_df_heavy(lp + "self_attn.q_proj", Hq * HD, D, df_q_off, df.hq_local * HD, 0, D, df.cfg.weight_group_size);
+                dl.k_proj = load_df_heavy(lp + "self_attn.k_proj", Hkv * HD, D, df_kv_off, df.hkv_local * HD, 0, D, df.cfg.weight_group_size);
+                dl.v_proj = load_df_heavy(lp + "self_attn.v_proj", Hkv * HD, D, df_kv_off, df.hkv_local * HD, 0, D, df.cfg.weight_group_size);
             } else {
                 dl.fused_qkv = true;
-                dl.qkv_proj = load_df_heavy(lp + "self_attn.qkv_proj", (Hq + 2 * Hkv) * HD, D);
+                dl.qkv_proj = load_df_heavy(lp + "self_attn.qkv_proj", (Hq + 2 * Hkv) * HD, D, 0, -1, 0, -1, df.cfg.weight_group_size);
             }
-            dl.o_proj = load_df_heavy(lp + "self_attn.o_proj", D, Hq * HD, 0, D, df_q_off, df.hq_local * HD);
-            dl.mlp_gate = load_df_heavy(lp + "mlp.gate_proj", I, D, df_i_off, df.inter_local, 0, D);
-            dl.mlp_up   = load_df_heavy(lp + "mlp.up_proj", I, D, df_i_off, df.inter_local, 0, D);
+            dl.o_proj = load_df_heavy(lp + "self_attn.o_proj", D, Hq * HD, 0, D, df_q_off, df.hq_local * HD, df.cfg.weight_group_size);
+            dl.mlp_gate = load_df_heavy(lp + "mlp.gate_proj", I, D, df_i_off, df.inter_local, 0, D, df.cfg.weight_group_size);
+            dl.mlp_up   = load_df_heavy(lp + "mlp.up_proj", I, D, df_i_off, df.inter_local, 0, D, df.cfg.weight_group_size);
             dl.fused_mlp_gu = try_fuse_mlp_gu_linear(*rt, dl.mlp_gate, dl.mlp_up, dl.mlp_gu);
-            dl.mlp_down = load_df_heavy(lp + "mlp.down_proj", D, I, 0, D, df_i_off, df.inter_local);
+            dl.mlp_down = load_df_heavy(lp + "mlp.down_proj", D, I, 0, D, df_i_off, df.inter_local, df.cfg.weight_group_size);
             tile_q4_linears({&dl.q_proj, &dl.k_proj, &dl.v_proj, &dl.qkv_proj, &dl.o_proj,
                              &dl.mlp_gate, &dl.mlp_up, &dl.mlp_gu, &dl.mlp_down});
 
@@ -4504,8 +4504,8 @@ struct MuseGlimmerModel::Impl {
             const std::string succ_name = st.has(spfx + "successor_codebook") || st.has(spfx + "successor_codebook_packed")
                                               ? (spfx + "successor_codebook")
                                               : "candidate_selector.successor_codebook";
-            load_codebook_bf16_host(st, stream, pred_name, df.cfg.vocab_size, df.cfg.selector_rank, df.pred_cb_host, df_qgs);
-            load_codebook_bf16_host(st, stream, succ_name, df.cfg.vocab_size, df.cfg.selector_rank, df.succ_cb_host, df_qgs);
+            load_codebook_bf16_host(st, stream, pred_name, df.cfg.vocab_size, df.cfg.selector_rank, df.pred_cb_host, df.cfg.weight_group_size);
+            load_codebook_bf16_host(st, stream, succ_name, df.cfg.vocab_size, df.cfg.selector_rank, df.succ_cb_host, df.cfg.weight_group_size);
         }
 
         // Allocate DFlash scratch buffers (sharded across TP ranks when df.tp_sharded is active).
