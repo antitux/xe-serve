@@ -686,6 +686,72 @@ MuseLinear load_muse_linear(L0Runtime& rt, const SafetensorsStore& st, Safetenso
             std::vector<uint16_t> h_sc, h_off;
             tensor_to_f16_host(st, stream, *tv_sc, h_sc, full_n, full_g, row_off, local_n, col_off / qgs, loc_g);
             tensor_to_f16_host(st, stream, *tv_off, h_off, full_n, full_g, row_off, local_n, col_off / qgs, loc_g);
+            // Load-time gs collapse: if the declared gs<256 scales/offsets are
+            // exact 8x replications of a gs256 tensor (groups 8k..8k+7 identical
+            // for every row), repack to [local_n, loc_g/8] and run the gs256
+            // kernel paths. Only valid when the slice starts on a gs256
+            // boundary (col_off % 256 == 0); TP4 ranks starting mid-group keep
+            // the declared gs. Detection is bitwise exact: any genuinely
+            // fine-grained checkpoint falls through unchanged.
+            if (qgs < 256 && (col_off % 256) == 0 && (loc_g % 8) == 0) {
+                bool replicated = true;
+                for (int r = 0; r < local_n && replicated; ++r) {
+                    for (int g = 0; g < loc_g; g += 8) {
+                        for (int t = 1; t < 8; ++t) {
+                            if (h_sc[(size_t)r * loc_g + g + t] != h_sc[(size_t)r * loc_g + g] ||
+                                h_off[(size_t)r * loc_g + g + t] != h_off[(size_t)r * loc_g + g]) {
+                                replicated = false;
+                                break;
+                            }
+                        }
+                        if (!replicated) break;
+                    }
+                }
+                if (replicated) {
+                    const int loc_g256 = loc_g / 8;
+                    std::vector<uint16_t> c_sc((size_t)local_n * loc_g256);
+                    std::vector<uint16_t> c_off((size_t)local_n * loc_g256);
+                    for (int r = 0; r < local_n; ++r)
+                        for (int g = 0; g < loc_g256; ++g) {
+                            c_sc[(size_t)r * loc_g256 + g] = h_sc[(size_t)r * loc_g + 8 * g];
+                            c_off[(size_t)r * loc_g256 + g] = h_off[(size_t)r * loc_g + 8 * g];
+                        }
+                    rt.free_device(lin.sc_dev, gs_bytes);
+                    rt.free_device(lin.off_dev, gs_bytes);
+                    const size_t gs256_bytes = (size_t)local_n * (size_t)loc_g256 * sizeof(uint16_t);
+                    lin.sc_dev = rt.alloc_device(gs256_bytes);
+                    lin.off_dev = rt.alloc_device(gs256_bytes);
+                    h_sc.swap(c_sc);
+                    h_off.swap(c_off);
+                    lin.gs = 256;
+                    lin.sc_bytes = gs256_bytes;
+                    lin.off_bytes = gs256_bytes;
+                    lin.weight_bytes = wp_bytes + 2 * gs256_bytes;
+                    weight_vram_acc += lin.weight_bytes;
+                    // Upload the collapsed vectors here (transpose if needed)
+                    // and return; the shared h2d below uses the stale gs_bytes.
+                    if (transpose_q4_scales) {
+                        std::vector<uint16_t> h_sc_t((size_t)loc_g256 * (size_t)local_n);
+                        std::vector<uint16_t> h_off_t((size_t)loc_g256 * (size_t)local_n);
+                        for (int r = 0; r < local_n; ++r)
+                            for (int g = 0; g < loc_g256; ++g) {
+                                h_sc_t[(size_t)g * local_n + r] = h_sc[(size_t)r * loc_g256 + g];
+                                h_off_t[(size_t)g * local_n + r] = h_off[(size_t)r * loc_g256 + g];
+                            }
+                        L0Runtime::DmaUnwindGuard guard(rt);
+                        rt.h2d(lin.sc_dev, h_sc_t.data(), gs256_bytes);
+                        rt.h2d(lin.off_dev, h_off_t.data(), gs256_bytes);
+                        rt.sync();
+                    } else {
+                        L0Runtime::DmaUnwindGuard guard(rt);
+                        rt.h2d(lin.sc_dev, h_sc.data(), gs256_bytes);
+                        rt.h2d(lin.off_dev, h_off.data(), gs256_bytes);
+                        rt.sync();
+                    }
+                    lin.w_bytes = wp_bytes;
+                    return lin;
+                }
+            }
             if (transpose_q4_scales) {
                 std::vector<uint16_t> h_sc_t((size_t)loc_g * (size_t)local_n);
                 std::vector<uint16_t> h_off_t((size_t)loc_g * (size_t)local_n);
