@@ -7315,54 +7315,48 @@ kernel void mg_q4_xmx_m32_i8_bf16_g128(
         const int k0 = kb << 5;
         const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
         const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
-        short8 a20 = (short8)(0), a21 = (short8)(0), a30 = (short8)(0), a31 = (short8)(0);
+        const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
+        const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
+        const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
+        const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
+        const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+        const uint2 q0 = mg_q4_u32_to_i8x8(wq1.x);
+        const uint2 q1 = mg_q4_u32_to_i8x8(wq1.y);
+        const uint2 q2 = mg_q4_u32_to_i8x8(wq1.z);
+        const uint2 q3 = mg_q4_u32_to_i8x8(wq1.w);
+        const int8 b1 = as_int8((uint8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y));
+        // Interleave reads with MADs: only 2 A-operands live at a time.
         {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
-            a00 = as_short8(vload8(0, &ab[0]));
-            a01 = as_short8(vload8(0, &ab[8]));
+            const short8 a00 = as_short8(vload8(0, &ab[0]));
+            const short8 a01 = as_short8(vload8(0, &ab[8]));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
         }
         if (has_m1) {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
-            a10 = as_short8(vload8(0, &ab[0]));
-            a11 = as_short8(vload8(0, &ab[8]));
+            const short8 a10 = as_short8(vload8(0, &ab[0]));
+            const short8 a11 = as_short8(vload8(0, &ab[8]));
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
         }
         if (has_m2) {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 16), ab);
-            a20 = as_short8(vload8(0, &ab[0]));
-            a21 = as_short8(vload8(0, &ab[8]));
+            const short8 a20 = as_short8(vload8(0, &ab[0]));
+            const short8 a21 = as_short8(vload8(0, &ab[8]));
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(a20, b0, c2);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(a21, b1, c2);
         }
         if (has_m3) {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 24), ab);
-            a30 = as_short8(vload8(0, &ab[0]));
-            a31 = as_short8(vload8(0, &ab[8]));
-        }
-        {
-            const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
-            const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
-            const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
-            const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
-            const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
-            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
-            if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(a20, b0, c2);
-            if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(a30, b0, c3);
-        }
-
-        {
-            const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x);
-            const uint2 p1 = mg_q4_u32_to_i8x8(wq1.y);
-            const uint2 p2 = mg_q4_u32_to_i8x8(wq1.z);
-            const uint2 p3 = mg_q4_u32_to_i8x8(wq1.w);
-            const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
-            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
-            if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(a21, b1, c2);
-            if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(a31, b1, c3);
+            const short8 a30 = as_short8(vload8(0, &ab[0]));
+            const short8 a31 = as_short8(vload8(0, &ab[8]));
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(a30, b0, c3);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(a31, b1, c3);
         }
         }
         if ((chunks_per_group & 1) && kb0 + chunks_per_group - 1 < (K >> 5)) {
@@ -7489,54 +7483,48 @@ kernel void mg_q4_xmx_m32_i8_bf16_g256(
         const int k0 = kb << 5;
         const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
         const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
-        short8 a20 = (short8)(0), a21 = (short8)(0), a30 = (short8)(0), a31 = (short8)(0);
+        const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
+        const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
+        const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
+        const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
+        const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+        const uint2 q0 = mg_q4_u32_to_i8x8(wq1.x);
+        const uint2 q1 = mg_q4_u32_to_i8x8(wq1.y);
+        const uint2 q2 = mg_q4_u32_to_i8x8(wq1.z);
+        const uint2 q3 = mg_q4_u32_to_i8x8(wq1.w);
+        const int8 b1 = as_int8((uint8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y));
+        // Interleave reads with MADs: only 2 A-operands live at a time.
         {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
-            a00 = as_short8(vload8(0, &ab[0]));
-            a01 = as_short8(vload8(0, &ab[8]));
+            const short8 a00 = as_short8(vload8(0, &ab[0]));
+            const short8 a01 = as_short8(vload8(0, &ab[8]));
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
         }
         if (has_m1) {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
-            a10 = as_short8(vload8(0, &ab[0]));
-            a11 = as_short8(vload8(0, &ab[8]));
+            const short8 a10 = as_short8(vload8(0, &ab[0]));
+            const short8 a11 = as_short8(vload8(0, &ab[8]));
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
         }
         if (has_m2) {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 16), ab);
-            a20 = as_short8(vload8(0, &ab[0]));
-            a21 = as_short8(vload8(0, &ab[8]));
+            const short8 a20 = as_short8(vload8(0, &ab[0]));
+            const short8 a21 = as_short8(vload8(0, &ab[8]));
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(a20, b0, c2);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(a21, b1, c2);
         }
         if (has_m3) {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 24), ab);
-            a30 = as_short8(vload8(0, &ab[0]));
-            a31 = as_short8(vload8(0, &ab[8]));
-        }
-        {
-            const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x);
-            const uint2 p1 = mg_q4_u32_to_i8x8(wq0.y);
-            const uint2 p2 = mg_q4_u32_to_i8x8(wq0.z);
-            const uint2 p3 = mg_q4_u32_to_i8x8(wq0.w);
-            const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
-            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
-            if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(a20, b0, c2);
-            if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(a30, b0, c3);
-        }
-
-        {
-            const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x);
-            const uint2 p1 = mg_q4_u32_to_i8x8(wq1.y);
-            const uint2 p2 = mg_q4_u32_to_i8x8(wq1.z);
-            const uint2 p3 = mg_q4_u32_to_i8x8(wq1.w);
-            const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
-            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
-            if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(a21, b1, c2);
-            if (has_m3) c3 = intel_sub_group_i8_i8_matrix_mad_k32(a31, b1, c3);
+            const short8 a30 = as_short8(vload8(0, &ab[0]));
+            const short8 a31 = as_short8(vload8(0, &ab[8]));
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(a30, b0, c3);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(a31, b1, c3);
         }
         }
         if ((chunks_per_group & 1) && kb0 + chunks_per_group - 1 < (K >> 5)) {
