@@ -4764,13 +4764,13 @@ kernel void mg_q4_xmx_m16_i8_bf16_g128(
     const float8 sa1  = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
     float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f);
     const int chunks_per_group = 128 >> 5;
-    const int G = K >> 128;
+    const int G = K >> 7;
     for (int gidx = 0; gidx < G; ++gidx) {
         int8 c0 = (int8)(0), c1 = (int8)(0);
         const int npairs = chunks_per_group >> 1;
         #pragma unroll 4
         for (int s = 0; s < npairs; ++s) {
-            const int k0 = (gidx << 128) + (s << 6);
+            const int k0 = (gidx << 7) + (s << 6);
             const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
             const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
             short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
@@ -4806,7 +4806,7 @@ kernel void mg_q4_xmx_m16_i8_bf16_g128(
             }
         }
         if (chunks_per_group & 1) {
-            const int k0 = (gidx << 128) + ((chunks_per_group - 1) << 5);
+            const int k0 = (gidx << 7) + ((chunks_per_group - 1) << 5);
             const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
             short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
             {
@@ -4881,13 +4881,13 @@ kernel void mg_q4_xmx_m16_i8_bf16_g256(
     const float8 sa1  = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
     float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f);
     const int chunks_per_group = 256 >> 5;
-    const int G = K >> 256;
+    const int G = K >> 8;
     for (int gidx = 0; gidx < G; ++gidx) {
         int8 c0 = (int8)(0), c1 = (int8)(0);
         const int npairs = chunks_per_group >> 1;
         #pragma unroll 4
         for (int s = 0; s < npairs; ++s) {
-            const int k0 = (gidx << 256) + (s << 6);
+            const int k0 = (gidx << 8) + (s << 6);
             const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
             const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
             short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
@@ -4923,7 +4923,7 @@ kernel void mg_q4_xmx_m16_i8_bf16_g256(
             }
         }
         if (chunks_per_group & 1) {
-            const int k0 = (gidx << 256) + ((chunks_per_group - 1) << 5);
+            const int k0 = (gidx << 8) + ((chunks_per_group - 1) << 5);
             const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
             short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
             {
@@ -8097,29 +8097,20 @@ kernel void mg_q4_xmx_m16_sk4_i8_bf16(
     const float8 sa1 = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
     float8 f0 = (float8)(0.0f), f1 = f0;
 
-    // Split-K over 64-K blocks (chunks kb, kb+1); rescale between the two MADs
-    // when a group boundary falls between chunks. gs=256 -> boundary every 8 chunks.
+    // Split-K over whole groups (each subgroup owns whole groups,
+    // rescale once per group). gs-dynamic: chunks_per_group = gs >> 5.
     const int chunks_per_group = gs >> 5;
-    const int nblocks = (K >> 5) >> 1;
-    const int b_chunk = (nblocks + 3) >> 2;
-    const int b0 = sg * b_chunk;
-    const int b1 = min(nblocks, b0 + b_chunk);
-    // Per-group loop (upstream shape): process only the chunks of
-    // this group that fall in this sub-group's block range, rescale
-    // once per group after the inner loop.
     const int G = K >> mg_ilog2(gs);
-    for (int gidx = 0; gidx < G; ++gidx) {
-        const int g_lo = gidx * chunks_per_group;
-        const int lo = max(g_lo, b0 << 1);
-        const int hi = min(g_lo + chunks_per_group, b1 << 1);
-        if (lo >= hi) continue;
+    const int g_chunk = (G + 3) >> 2;
+    const int g0 = sg * g_chunk;
+    const int g1 = min(G, g0 + g_chunk);
+    for (int g = g0; g < g1; ++g) {
         int8 c0 = (int8)(0), c1 = c0;
-        
-        for (int kb = lo; kb + 1 < hi; kb += 2) {
-        const int k0 = kb << 5;
-        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
+        #pragma unroll 1
+        for (int s = 0; s < chunks_per_group; ++s) {
+            const int k0 = (g << mg_ilog2(gs)) + (s << 5);
+            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+            short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
         {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
@@ -8137,37 +8128,7 @@ kernel void mg_q4_xmx_m16_sk4_i8_bf16(
             if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0v, c1);
         }
 
-        {
-            const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x), p1 = mg_q4_u32_to_i8x8(wq1.y), p2 = mg_q4_u32_to_i8x8(wq1.z), p3 = mg_q4_u32_to_i8x8(wq1.w);
-            const int8 b1v = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1v, c0);
-            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1v, c1);
         }
-        }
-        if ((hi - lo) & 1) {
-            const int kb = hi - 1;
-        const int k0 = kb << 5;
-        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-        short8 a00, a01 = (short8)(0), a10 = (short8)(0), a11 = (short8)(0);
-        {
-            ushort ab[16];
-            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
-            a00 = as_short8(vload8(0, &ab[0]));
-        }
-        if (has_m1) {
-            ushort ab[16];
-            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
-            a10 = as_short8(vload8(0, &ab[0]));
-        }
-        {
-            const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x), p1 = mg_q4_u32_to_i8x8(wq0.y), p2 = mg_q4_u32_to_i8x8(wq0.z), p3 = mg_q4_u32_to_i8x8(wq0.w);
-            const int8 b0v = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0v, c0);
-            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0v, c1);
-        }
-        }
-
-        const int g = gidx;
         const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
         const float sc_w   = (float)Wsc_T[gn];
         const float sc_off = sc_w * (float)Woff_T[gn];
@@ -8224,29 +8185,20 @@ kernel void mg_q4_xmx_m16_sk8_i8_bf16(
     const float8 sa1 = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
     float8 f0 = (float8)(0.0f), f1 = f0;
 
-    // Split-K over 64-K blocks (chunks kb, kb+1); rescale between the two MADs
-    // when a group boundary falls between chunks. gs=256 -> boundary every 8 chunks.
+    // Split-K over whole groups (each subgroup owns whole groups,
+    // rescale once per group). gs-dynamic: chunks_per_group = gs >> 5.
     const int chunks_per_group = gs >> 5;
-    const int nblocks = (K >> 5) >> 1;
-    const int b_chunk = (nblocks + 7) >> 3;
-    const int b0 = sg * b_chunk;
-    const int b1 = min(nblocks, b0 + b_chunk);
-    // Per-group loop (upstream shape): process only the chunks of
-    // this group that fall in this sub-group's block range, rescale
-    // once per group after the inner loop.
     const int G = K >> mg_ilog2(gs);
-    for (int gidx = 0; gidx < G; ++gidx) {
-        const int g_lo = gidx * chunks_per_group;
-        const int lo = max(g_lo, b0 << 1);
-        const int hi = min(g_lo + chunks_per_group, b1 << 1);
-        if (lo >= hi) continue;
+    const int g_chunk = (G + 7) >> 3;
+    const int g0 = sg * g_chunk;
+    const int g1 = min(G, g0 + g_chunk);
+    for (int g = g0; g < g1; ++g) {
         int8 c0 = (int8)(0), c1 = c0;
-        
-        for (int kb = lo; kb + 1 < hi; kb += 2) {
-        const int k0 = kb << 5;
-        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-        const uint4 wq1 = *(const global uint4*)(wrow + (((size_t)k0 + 32ULL) >> 1));
-        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
+        #pragma unroll 1
+        for (int s = 0; s < chunks_per_group; ++s) {
+            const int k0 = (g << mg_ilog2(gs)) + (s << 5);
+            const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+            short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
         {
             ushort ab[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
@@ -8264,37 +8216,7 @@ kernel void mg_q4_xmx_m16_sk8_i8_bf16(
             if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0v, c1);
         }
 
-        {
-            const uint2 p0 = mg_q4_u32_to_i8x8(wq1.x), p1 = mg_q4_u32_to_i8x8(wq1.y), p2 = mg_q4_u32_to_i8x8(wq1.z), p3 = mg_q4_u32_to_i8x8(wq1.w);
-            const int8 b1v = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1v, c0);
-            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1v, c1);
         }
-        }
-        if ((hi - lo) & 1) {
-            const int kb = hi - 1;
-        const int k0 = kb << 5;
-        const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
-        short8 a00, a01 = (short8)(0), a10 = (short8)(0), a11 = (short8)(0);
-        {
-            ushort ab[16];
-            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
-            a00 = as_short8(vload8(0, &ab[0]));
-        }
-        if (has_m1) {
-            ushort ab[16];
-            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0 + 8), ab);
-            a10 = as_short8(vload8(0, &ab[0]));
-        }
-        {
-            const uint2 p0 = mg_q4_u32_to_i8x8(wq0.x), p1 = mg_q4_u32_to_i8x8(wq0.y), p2 = mg_q4_u32_to_i8x8(wq0.z), p3 = mg_q4_u32_to_i8x8(wq0.w);
-            const int8 b0v = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0v, c0);
-            if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0v, c1);
-        }
-        }
-
-        const int g = gidx;
         const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
         const float sc_w   = (float)Wsc_T[gn];
         const float sc_off = sc_w * (float)Woff_T[gn];
