@@ -11690,7 +11690,7 @@ kernel void mg_q4_strip_dequant_bf16(
     const int g_step = (int)get_num_groups(1);
 
     global uint* wt = W_strip + (long)nt * (long)kb_tot * 128L;
-    local uint s_T[4][8][8][17];
+    local uint s_T[4][8][17][8];
 
     for (int g = (int)get_group_id(1); g < G; g += g_step) {
         const size_t ku = ((size_t)g << 4) + (size_t)lane;
@@ -11713,14 +11713,10 @@ kernel void mg_q4_strip_dequant_bf16(
             const uint4 q1 = mg_q4_u32_to_bf16x8_vec(w1, sc1, b1);
             const uint4 q2 = mg_q4_u32_to_bf16x8_vec(w2, sc2, b2);
             const uint4 q3 = mg_q4_u32_to_bf16x8_vec(w3, sc3, b3);
-            s_T[sg][blk_l][p0 + 0][r + 0] = q0.x; s_T[sg][blk_l][p0 + 1][r + 0] = q0.y;
-            s_T[sg][blk_l][p0 + 2][r + 0] = q0.z; s_T[sg][blk_l][p0 + 3][r + 0] = q0.w;
-            s_T[sg][blk_l][p0 + 0][r + 1] = q1.x; s_T[sg][blk_l][p0 + 1][r + 1] = q1.y;
-            s_T[sg][blk_l][p0 + 2][r + 1] = q1.z; s_T[sg][blk_l][p0 + 3][r + 1] = q1.w;
-            s_T[sg][blk_l][p0 + 0][r + 2] = q2.x; s_T[sg][blk_l][p0 + 1][r + 2] = q2.y;
-            s_T[sg][blk_l][p0 + 2][r + 2] = q2.z; s_T[sg][blk_l][p0 + 3][r + 2] = q2.w;
-            s_T[sg][blk_l][p0 + 0][r + 3] = q3.x; s_T[sg][blk_l][p0 + 1][r + 3] = q3.y;
-            s_T[sg][blk_l][p0 + 2][r + 3] = q3.z; s_T[sg][blk_l][p0 + 3][r + 3] = q3.w;
+            *(uint4*)&s_T[sg][blk_l][r + 0][p0] = q0;
+            *(uint4*)&s_T[sg][blk_l][r + 1][p0] = q1;
+            *(uint4*)&s_T[sg][blk_l][r + 2][p0] = q2;
+            *(uint4*)&s_T[sg][blk_l][r + 3][p0] = q3;
         }
         sub_group_barrier(CLK_LOCAL_MEM_FENCE);
         const int kb_base = g << 3;
@@ -11729,7 +11725,7 @@ kernel void mg_q4_strip_dequant_bf16(
             global uint* dst = wt + (long)(kb_base + b) * 128L;
             #pragma unroll
             for (int p = 0; p < 8; ++p) {
-                dst[p * 16 + lane] = s_T[sg][b][p][lane];
+                dst[p * 16 + lane] = s_T[sg][b][lane][p];
             }
         }
         sub_group_barrier(CLK_LOCAL_MEM_FENCE);
