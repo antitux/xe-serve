@@ -11550,6 +11550,246 @@ kernel void mg_attn_sigmoid_gate_had128_actq_row(
     }
 }
 
+// =============================================================================
+// TP4 P2P AllReduce (N-rank generalization of the TP2 kernels above).
+// Slab layout: each rank's recv slab holds 2 epoch slots x tp_size per-rank
+// regions of tp_epoch_bytes; region (slot, src_rank) is at
+// slab + (slot * tp_size + src_rank) * tp_epoch_bytes. peer_bufs[r] is rank
+// r's slab base; peer_flags[r] is rank r's flag array (flag index = writer
+// rank). All ranks accumulate in ascending rank order for determinism.
+// =============================================================================
+
+// TP4 small-M (M <= 16) zero-host-sync P2P BF16 AllReduce.
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_tp4_ar_p2p_bf16(
+    global ushort*      restrict buf,
+    global const ulong* restrict peer_bufs,
+    global const ulong* restrict peer_flags,
+    global uint*        restrict sync,
+    const int rank, const int tp_size, const int M, const int H, const int slot_stride
+) {
+    const int m    = (int)get_group_id(0);
+    const int lid  = (int)get_local_id(0);
+    local uint ep_slm;
+    if (lid == 0) ep_slm = sync[0] + 1u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep   = ep_slm;
+    const uint slot = ep & 1u;
+    const int n_vec = H >> 3;
+    const long row_off  = (long)m * (long)H;
+    const long slot_off = (long)slot * (long)tp_size * (long)slot_stride;
+    global const uint4* src_v = (global const uint4*)(buf + row_off);
+    for (int dst = 0; dst < tp_size; ++dst) {
+        if (dst == rank) continue;
+        global uint4* pdst = (global uint4*)(((global ushort*)(uintptr_t)peer_bufs[dst]) +
+                                             slot_off + (long)rank * (long)slot_stride + row_off);
+        for (int v = lid; v < n_vec; v += 256) pdst[v] = src_v[v];
+    }
+
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+    if (lid == 0) {
+        volatile global atomic_uint* cnt = (volatile global atomic_uint*)(sync + 8);
+        const uint old = atomic_fetch_add_explicit(cnt, 1u, memory_order_acq_rel, memory_scope_device);
+        if ((int)old == (int)get_num_groups(0) - 1) {
+            atomic_store_explicit(cnt, 0u, memory_order_relaxed, memory_scope_device);
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            for (int dst = 0; dst < tp_size; ++dst) {
+                if (dst == rank) continue;
+                volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[dst];
+                atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+            }
+        }
+        volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+        for (int src = 0; src < tp_size; ++src) {
+            if (src == rank) continue;
+            while ((int)(atomic_load_explicit(&mf[src], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+
+    global uint4* out_v = (global uint4*)(buf + row_off);
+    for (int v = lid; v < n_vec; v += 256) {
+        const ushort8 a = as_ushort8(src_v[v]);
+        float8 s = mg_unpack_bf16_8(as_uint4(a));
+        for (int src = 0; src < tp_size; ++src) {
+            if (src == rank) continue;
+            global const uint4* recv_v = (global const uint4*)(((global ushort*)(uintptr_t)peer_bufs[rank]) +
+                                                                slot_off + (long)src * (long)slot_stride + row_off);
+            const float8 b = mg_unpack_bf16_8(recv_v[v]);
+            s = s + b;
+        }
+        out_v[v] = as_uint4(mg_pack_bf16_8(s));
+    }
+}
+
+// TP4 single-thread cross-GPU P2P barrier for large-M prefill chunks (M > 16).
+// Grid: (1, 1, 1), Local: (1, 1, 1)
+kernel void mg_tp4_barrier_peer(
+    global const ulong* restrict peer_flags,
+    global uint*        restrict sync,
+    const int rank, const int tp_size
+) {
+    if (get_global_id(0) != 0) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+    const uint ep = ++sync[0];
+    for (int dst = 0; dst < tp_size; ++dst) {
+        if (dst == rank) continue;
+        volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[dst];
+        atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+    }
+    volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+    for (int src = 0; src < tp_size; ++src) {
+        if (src == rank) continue;
+        while ((int)(atomic_load_explicit(&mf[src], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+        }
+    }
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+}
+
+// TP4 fused P2P AllReduce + centered sandwich RMSNorm (BF16 wire format).
+// N-rank generalization of mg_tp2_ar_p2p_post_pre_norm_bf16: push to all
+// peers, wait for all, accumulate in ascending rank order into SLM, then the
+// same Pass 2/3 RMS passes. Grid: (M, 1, 1), Local: (256, 1, 1); D <= 8192, D % 32 == 0.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_tp4_ar_p2p_post_pre_norm_bf16(
+    global ushort*       restrict residual,
+    const global ushort* restrict sub_out,
+    const global ushort* restrict post_w,
+    const global ushort* restrict pre_w,
+    global ushort*       restrict norm_out,
+    global const ulong*  restrict peer_bufs,
+    global const ulong*  restrict peer_flags,
+    global uint*         restrict sync,
+    const int rank, const int tp_size, const int M, const int D, const int slot_stride,
+    const float post_eps, const float pre_eps, const int pre_centered
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= M) return;
+    const int lid  = (int)get_local_id(0);
+    const int n8   = D >> 3;
+
+    local uint  ep_slm;
+    local float sg_red[16];
+    local float sg_res[2];
+    local uint4 s_ar[1024]; // 16 KiB SLM -> supports D up to 8192 (Muse D=6656 -> 832 uint4)
+
+    if (lid == 0) ep_slm = sync[0] + 1u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep   = ep_slm;
+    const uint slot = ep & 1u;
+    const long row_off  = (long)m * (long)D;
+    const long slot_off = (long)slot * (long)tp_size * (long)slot_stride;
+
+    const global uint4* src_v = (const global uint4*)(sub_out + row_off);
+    for (int dst = 0; dst < tp_size; ++dst) {
+        if (dst == rank) continue;
+        global uint4* pdst = (global uint4*)(((global ushort*)(uintptr_t)peer_bufs[dst]) +
+                                             slot_off + (long)rank * (long)slot_stride + row_off);
+        for (int v = lid; v < n8; v += 256) pdst[v] = src_v[v];
+    }
+
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+    if (lid == 0) {
+        volatile global atomic_uint* cnt = (volatile global atomic_uint*)(sync + 8);
+        const uint old = atomic_fetch_add_explicit(cnt, 1u, memory_order_acq_rel, memory_scope_device);
+        if ((int)old == (int)get_num_groups(0) - 1) {
+            atomic_store_explicit(cnt, 0u, memory_order_relaxed, memory_scope_device);
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            for (int dst = 0; dst < tp_size; ++dst) {
+                if (dst == rank) continue;
+                volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[dst];
+                atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+            }
+        }
+        volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+        for (int src = 0; src < tp_size; ++src) {
+            if (src == rank) continue;
+            while ((int)(atomic_load_explicit(&mf[src], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+
+    // Pass 1: ordered BF16 AllReduce into SLM + accumulate RMS of reduced sub_out.
+    float sum2_s = 0.0f;
+    for (int v = lid; v < n8; v += 256) {
+        float8 s = mg_unpack_bf16_8(src_v[v]);
+        for (int src = 0; src < tp_size; ++src) {
+            if (src == rank) continue;
+            const global uint4* recv_v = (const global uint4*)(((global ushort*)(uintptr_t)peer_bufs[rank]) +
+                                                                slot_off + (long)src * (long)slot_stride + row_off);
+            s = s + mg_unpack_bf16_8(recv_v[v]);
+        }
+        const uint4 pk = mg_pack_bf16_8(s);
+        s_ar[v] = pk;
+        const float8 sf = mg_unpack_bf16_8(pk);
+        sum2_s = fma(sf.s0, sf.s0, fma(sf.s1, sf.s1, fma(sf.s2, sf.s2, fma(sf.s3, sf.s3, sum2_s))));
+        sum2_s = fma(sf.s4, sf.s4, fma(sf.s5, sf.s5, fma(sf.s6, sf.s6, fma(sf.s7, sf.s7, sum2_s))));
+    }
+    float sgs = sub_group_reduce_add(sum2_s);
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) {
+        const float tot = sub_group_reduce_add(sg_red[lid]);
+        if (lid == 0) sg_res[0] = rsqrt(tot / (float)D + post_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_post = sg_res[0];
+
+    // Pass 2: residual += centered_rmsnorm(s_ar, post_w), write residual & s_ar, accumulate RMS of residual
+    global uint4*       rv  = (global uint4*)(residual + row_off);
+    const global uint4* pwv = (const global uint4*)post_w;
+    const global uint4* prw = (const global uint4*)pre_w;
+    global uint4*       nv  = (global uint4*)(norm_out + row_off);
+
+    float sum2_r = 0.0f;
+    for (int v = lid; v < n8; v += 256) {
+        const float8 u   = mg_unpack_bf16_8(s_ar[v]);
+        const float8 pw  = mg_unpack_bf16_8(pwv[v]);
+        const float8 rv0 = mg_unpack_bf16_8(rv[v]);
+        const float8 r = (float8)(
+            mg_bfr(rv0.s0 + mg_bfr(u.s0 * inv_post * (1.0f + pw.s0))),
+            mg_bfr(rv0.s1 + mg_bfr(u.s1 * inv_post * (1.0f + pw.s1))),
+            mg_bfr(rv0.s2 + mg_bfr(u.s2 * inv_post * (1.0f + pw.s2))),
+            mg_bfr(rv0.s3 + mg_bfr(u.s3 * inv_post * (1.0f + pw.s3))),
+            mg_bfr(rv0.s4 + mg_bfr(u.s4 * inv_post * (1.0f + pw.s4))),
+            mg_bfr(rv0.s5 + mg_bfr(u.s5 * inv_post * (1.0f + pw.s5))),
+            mg_bfr(rv0.s6 + mg_bfr(u.s6 * inv_post * (1.0f + pw.s6))),
+            mg_bfr(rv0.s7 + mg_bfr(u.s7 * inv_post * (1.0f + pw.s7)))
+        );
+        const uint4 rpk = mg_pack_bf16_8(r);
+        rv[v]   = rpk;
+        s_ar[v] = rpk;
+        sum2_r = fma(r.s0, r.s0, fma(r.s1, r.s1, fma(r.s2, r.s2, fma(r.s3, r.s3, sum2_r))));
+        sum2_r = fma(r.s4, r.s4, fma(r.s5, r.s5, fma(r.s6, r.s6, fma(r.s7, r.s7, sum2_r))));
+    }
+    sgs = sub_group_reduce_add(sum2_r);
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) {
+        const float tot = sub_group_reduce_add(sg_red[lid]);
+        if (lid == 0) sg_res[1] = rsqrt(tot / (float)D + pre_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_pre = sg_res[1];
+
+    // Pass 3: norm_out = rmsnorm(s_ar, pre_w) (pre_centered=1 -> 1+w, pre_centered=0 -> w for final_norm)
+    for (int v = lid; v < n8; v += 256) {
+        const float8 r  = mg_unpack_bf16_8(s_ar[v]);
+        const float8 pw = mg_unpack_bf16_8(prw[v]);
+        const float8 w  = pre_centered ? ((float8)(1.0f) + pw) : pw;
+        nv[v] = mg_pack_bf16_8(r * inv_pre * w);
+    }
+}
+
 #ifndef MG_DECODE128_ONLY
 
 // Unpack 8 unsigned 4-bit nibbles -> 4 packed BF16 pairs for BF16 DPAS B-operand: w = fma(q, sc, bias).

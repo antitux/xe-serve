@@ -1203,6 +1203,9 @@ struct MuseGlimmerModel::Impl {
     std::unique_ptr<MuseZcKvState> zc;
     ze_kernel_handle_t k_tp2_ar_add = nullptr;
     ze_kernel_handle_t k_tp2_ar_p2p_bf16 = nullptr;
+    ze_kernel_handle_t k_tp4_ar_p2p_bf16 = nullptr;
+    ze_kernel_handle_t k_tp4_barrier_peer = nullptr;
+    ze_kernel_handle_t k_tp4_ar_p2p_post_pre_norm = nullptr;
     ze_kernel_handle_t k_tp2_ar_p2p_post_pre_norm = nullptr;
     ze_kernel_handle_t k_tp2_ar_p2p_i8_g32_post_pre_norm = nullptr;
     ze_kernel_handle_t k_tp2_ar_p2p_post_pre_norm_exl3_rot_asum = nullptr;
@@ -1361,6 +1364,7 @@ struct MuseGlimmerModel::Impl {
     // Geometry
     int hq_local = 0;
     int hkv_local = 0;
+    int kv_head_base = 0;  // first global KV head owned by this rank (replication when Hkv % tp != 0)
     int inter_local = 0;
     int v_off = 0;
     int v_local = 0;
@@ -1432,16 +1436,20 @@ struct MuseGlimmerModel::Impl {
     float* h_top64_vals = nullptr;     // pinned [head_cap, 64] float32
     bool last_logits_raw_exl3 = false; // true when fast strided top-64 skipped mg_logit_scale_softcap_f32
 
-    // TP=2 peer AllReduce (zero-host-sync P2P BF16 for M<=16, INT8 BCS P2P for M>16, host relay fallback)
+    // TP peer AllReduce (zero-host-sync P2P BF16 for M<=16, INT8 BCS P2P for M>16, host relay fallback).
+    // Slab layout (TP2 and TP4): each rank's recv slab holds 2 epoch slots x tp_size
+    // per-rank regions of tp_epoch_bytes; region (slot, src_rank) is at
+    // slab + (slot * tp_size + src_rank) * tp_epoch_bytes. tp_recv_dev[slot] is
+    // my slab's slot base; tp_peer_recv[dst][slot] is dst's region for my rank.
     void* tp_recv_dev[2] = {nullptr, nullptr};
-    void* tp_peer_recv[2] = {nullptr, nullptr};
+    void* tp_peer_recv[kDsv41EpMaxSize][2] = {};
     void* tp_pack_local_dev = nullptr;
     void* tp_flags_dev = nullptr;
     void* tp_sync_dev = nullptr;
     void* tp_peer_bufs_dev = nullptr;
     void* tp_peer_flags_dev = nullptr;
-    void* tp_host_buf[2] = {nullptr, nullptr};
-    void* tp_peer_host[2] = {nullptr, nullptr};
+    void* tp_host_buf[kDsv41EpMaxSize * 2] = {};  // [slot * tp_size + rank]
+    void* tp_peer_host[kDsv41EpMaxSize][2] = {};
     int tp_max_rows = 0;
     size_t tp_slot_bytes = 0;
     size_t tp_pack_local_bytes = 0;
@@ -1547,6 +1555,9 @@ struct MuseGlimmerModel::Impl {
         k_df_bidir_attn_slm_s1       = rt->get_kernel(mod128, "mg_dflash_bidir_attn_slm_s1_d128");
         k_tp2_ar_add                = rt->get_kernel(mod128, "mg_tp2_ar_add_bf16");
         k_tp2_ar_p2p_bf16           = rt->get_kernel(mod128, "mg_tp2_ar_p2p_bf16");
+        k_tp4_ar_p2p_bf16           = rt->try_get_kernel(mod128, "mg_tp4_ar_p2p_bf16");
+        k_tp4_barrier_peer          = rt->try_get_kernel(mod128, "mg_tp4_barrier_peer");
+        k_tp4_ar_p2p_post_pre_norm  = rt->try_get_kernel(mod128, "mg_tp4_ar_p2p_post_pre_norm_bf16");
         k_tp2_ar_p2p_post_pre_norm  = rt->try_get_kernel(mod128, "mg_tp2_ar_p2p_post_pre_norm_bf16");
         k_tp2_ar_p2p_i8_g32_post_pre_norm = rt->try_get_kernel(mod128, "mg_tp2_ar_p2p_i8_g32_post_pre_norm_bf16");
         k_tp2_ar_p2p_post_pre_norm_exl3_rot_asum = rt->try_get_kernel(mod128, "mg_tp2_ar_p2p_post_pre_norm_exl3_rot_asum_bf16");
@@ -2225,9 +2236,10 @@ struct MuseGlimmerModel::Impl {
                                     (size_t)tp_max_rows * sizeof(float);
         const size_t pack_b_max = std::max(pack_b_full, pack_b_g128);
         tp_epoch_bytes = ((std::max(tp_slot_bytes, pack_b_max) + (64ULL << 10) - 1) & ~((64ULL << 10) - 1));
-        void* recv_slab = rt->alloc_device_peer(2 * tp_epoch_bytes, 4096);
+        const int tp = opt.tp_size;
+        void* recv_slab = rt->alloc_device_peer((size_t)2 * (size_t)tp * tp_epoch_bytes, 4096);
         tp_recv_dev[0] = recv_slab;
-        tp_recv_dev[1] = static_cast<uint8_t*>(recv_slab) + tp_epoch_bytes;
+        tp_recv_dev[1] = static_cast<uint8_t*>(recv_slab) + (size_t)tp * tp_epoch_bytes;
         // MUSE_TP2_BATCH FIX: host slabs are allocated unconditionally. Under P2P the
         // drafter top-64 shard exchange in dflash_propose_shard publishes rank 1's shard
         // into rank 0's rank_host[0] slab; when this was null under P2P the exchange was
@@ -2236,62 +2248,144 @@ struct MuseGlimmerModel::Impl {
         // unaffected (tp_host_buf is only used by the non-P2P relay).
         // Stride is tp_epoch_bytes (not tp_slot_bytes) so tp_host_buf[1] matches
         // tp_peer_host[1] and the device recv slab (see #439).
-        void* host_slab = rt->alloc_host(2 * tp_epoch_bytes);
-        tp_host_buf[0] = host_slab;
-        tp_host_buf[1] = static_cast<uint8_t*>(host_slab) + tp_epoch_bytes;
+        void* host_slab = rt->alloc_host((size_t)2 * (size_t)tp * tp_epoch_bytes);
+        for (int slot = 0; slot < 2; ++slot)
+            for (int r = 0; r < tp; ++r)
+                tp_host_buf[slot * tp + r] = static_cast<uint8_t*>(host_slab) +
+                                             ((size_t)slot * (size_t)tp + (size_t)r) * tp_epoch_bytes;
         if (opt.tp_peer->p2p) {
             tp_pack_local_bytes = pack_b_max;
             tp_pack_local_dev = rt->alloc_device_peer(pack_b_max, 4096);
             tp_flags_dev      = rt->alloc_device_peer(64, 64);
             tp_sync_dev       = rt->alloc_device_peer(256, 64);
-            tp_peer_bufs_dev  = rt->alloc_device_peer(2 * sizeof(uint64_t), 64);
-            tp_peer_flags_dev = rt->alloc_device_peer(2 * sizeof(uint64_t), 64);
+            tp_peer_bufs_dev  = rt->alloc_device_peer((size_t)tp * sizeof(uint64_t), 64);
+            tp_peer_flags_dev = rt->alloc_device_peer((size_t)tp * sizeof(uint64_t), 64);
             rt->memset_zero(tp_flags_dev, 64);
             rt->memset_zero(tp_sync_dev, 256);
         }
         opt.tp_peer->publish_rank(opt.tp_rank, recv_slab, tp_flags_dev, host_slab,
-                                  2 * tp_epoch_bytes, tp_max_rows,
+                                  (size_t)2 * (size_t)tp * tp_epoch_bytes, tp_max_rows,
                                   (size_t)tp_max_rows * (size_t)cfg.hidden_size, opt.tp_size);
     }
 
     void link_tp_peers() {
         if (opt.tp_size <= 1 || opt.tp_peer == nullptr) return;
-        const int peer = 1 - opt.tp_rank;
+        const int tp = opt.tp_size;
         if (opt.tp_peer->p2p) {
-            void* pr = opt.tp_peer->rank_recv[peer];
-            tp_peer_recv[0] = pr;
-            tp_peer_recv[1] = static_cast<uint8_t*>(pr) + tp_epoch_bytes;
-            const uint64_t bufs[2] = {
-                reinterpret_cast<uint64_t>(opt.tp_peer->rank_recv[0]),
-                reinterpret_cast<uint64_t>(opt.tp_peer->rank_recv[1])
-            };
-            const uint64_t flags[2] = {
-                reinterpret_cast<uint64_t>(opt.tp_peer->rank_flags[0]),
-                reinterpret_cast<uint64_t>(opt.tp_peer->rank_flags[1])
-            };
+            // tp_peer_recv[dst][slot] = dst's region for my rank.
+            for (int dst = 0; dst < tp; ++dst) {
+                void* pr = opt.tp_peer->rank_recv[dst];
+                for (int slot = 0; slot < 2; ++slot)
+                    tp_peer_recv[dst][slot] = static_cast<uint8_t*>(pr) +
+                        ((size_t)slot * (size_t)tp + (size_t)opt.tp_rank) * tp_epoch_bytes;
+            }
+            uint64_t bufs[kDsv41EpMaxSize];
+            uint64_t flags[kDsv41EpMaxSize];
+            for (int r = 0; r < tp; ++r) {
+                bufs[r] = reinterpret_cast<uint64_t>(opt.tp_peer->rank_recv[r]);
+                flags[r] = reinterpret_cast<uint64_t>(opt.tp_peer->rank_flags[r]);
+            }
             {
                 L0Runtime::DmaUnwindGuard guard(*rt);
-                rt->h2d(tp_peer_bufs_dev, bufs, sizeof(bufs)); // h2d-batch-synced
-                rt->h2d(tp_peer_flags_dev, flags, sizeof(flags)); // h2d-batch-synced
+                rt->h2d(tp_peer_bufs_dev, bufs, (size_t)tp * sizeof(uint64_t)); // h2d-batch-synced
+                rt->h2d(tp_peer_flags_dev, flags, (size_t)tp * sizeof(uint64_t)); // h2d-batch-synced
                 rt->sync();
             }
-            for (int r = 0; r < 2; ++r) {
+            for (int r = 0; r < tp; ++r) {
                 ze_check(zeContextMakeMemoryResident(rt->context_, rt->device_,
-                                                     opt.tp_peer->rank_recv[r], 2 * tp_epoch_bytes),
+                                                     opt.tp_peer->rank_recv[r],
+                                                     (size_t)2 * (size_t)tp * tp_epoch_bytes),
                          "zeContextMakeMemoryResident(mg_tp_recv)");
                 ze_check(zeContextMakeMemoryResident(rt->context_, rt->device_,
                                                      opt.tp_peer->rank_flags[r], 64),
                          "zeContextMakeMemoryResident(mg_tp_flags)");
             }
         } else {
-            void* ph = opt.tp_peer->rank_host[peer];
-            tp_peer_host[0] = ph;
-            tp_peer_host[1] = static_cast<uint8_t*>(ph) + tp_epoch_bytes;
+            for (int dst = 0; dst < tp; ++dst) {
+                void* ph = opt.tp_peer->rank_host[dst];
+                for (int slot = 0; slot < 2; ++slot)
+                    tp_peer_host[dst][slot] = static_cast<uint8_t*>(ph) +
+                        ((size_t)slot * (size_t)tp + (size_t)dst) * tp_epoch_bytes;
+            }
         }
         opt.tp_peer->mark_linked(opt.tp_rank);
     }
 
-    void tp2_allreduce_inplace(void* local_dev, int M, int D) {
+    void tp_allreduce_inplace(void* local_dev, int M, int D) {
+        if (opt.tp_size <= 1 || opt.tp_peer == nullptr) return;
+        if (opt.tp_size == 2) {
+            // TP2: original implementation, verbatim (tp_peer_recv[1 - opt.tp_rank][slot] is the
+            // single peer's region; host relay uses slot-indexed buffers).
+            tp2_allreduce_inplace_impl(local_dev, M, D);
+            return;
+        }
+        if (opt.tp_size != 4) throw std::runtime_error("Fail-closed: tp_allreduce_inplace tp_size must be 2 or 4");
+        const int tp = opt.tp_size;
+        if (opt.tp_peer->p2p) {
+            if (M <= kMaxVerify && (D % 8) == 0 && k_tp4_ar_p2p_bf16 != nullptr) {
+                ++tp_ar_seq;
+                const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
+                rt->launch(k_tp4_ar_p2p_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
+                           local_dev, tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                           opt.tp_rank, tp, M, D, slot_bf16_stride);
+                return;
+            }
+            // Large-M BF16 path: push to every peer, barrier, then add each
+            // peer's region in ascending rank order (deterministic order).
+            for (int r0 = 0; r0 < M; r0 += tp_max_rows) {
+                const int nr = std::min(tp_max_rows, M - r0);
+                const int elems = nr * D;
+                const size_t bytes = (size_t)elems * sizeof(uint16_t);
+                void* src = static_cast<uint8_t*>(local_dev) + (size_t)r0 * (size_t)D * sizeof(uint16_t);
+                const int slot = (int)((++tp_ar_seq) & 1ULL);
+                for (int dst = 0; dst < tp; ++dst) {
+                    if (dst == opt.tp_rank) continue;
+                    rt->d2d(tp_peer_recv[dst][slot], src, bytes);
+                }
+                rt->launch(k_tp4_barrier_peer, 1, 1, 1, 1, 1, 1,
+                           tp_peer_flags_dev, tp_sync_dev, opt.tp_rank, tp);
+                rt->barrier();
+                for (int src_rank = 0; src_rank < tp; ++src_rank) {
+                    if (src_rank == opt.tp_rank) continue;
+                    void* peer_region = static_cast<uint8_t*>(tp_recv_dev[slot]) +
+                                        (size_t)src_rank * tp_epoch_bytes;
+                    rt->launch(k_tp2_ar_add, ceil_div_u32(elems, 256), 1, 1, 256, 1, 1,
+                               src, peer_region, elems);
+                }
+            }
+        } else {
+            // Host relay, N-rank: d2h own region, barrier, h2d every peer's
+            // region, add in ascending rank order, barrier.
+            for (int r0 = 0; r0 < M; r0 += tp_max_rows) {
+                const int nr = std::min(tp_max_rows, M - r0);
+                const int elems = nr * D;
+                const size_t bytes = (size_t)elems * sizeof(uint16_t);
+                void* src = static_cast<uint8_t*>(local_dev) + (size_t)r0 * (size_t)D * sizeof(uint16_t);
+                const int slot = (int)((++tp_ar_seq) & 1ULL);
+                rt->d2h(tp_host_buf[slot * tp + opt.tp_rank], src, bytes);
+                rt->sync();
+                opt.tp_peer->host_barrier(tp);
+                for (int src_rank = 0; src_rank < tp; ++src_rank) {
+                    if (src_rank == opt.tp_rank) continue;
+                    void* peer_region = static_cast<uint8_t*>(tp_recv_dev[slot]) +
+                                        (size_t)src_rank * tp_epoch_bytes;
+                    rt->h2d(peer_region, tp_peer_host[src_rank][slot], bytes);
+                }
+                rt->sync();
+                for (int src_rank = 0; src_rank < tp; ++src_rank) {
+                    if (src_rank == opt.tp_rank) continue;
+                    void* peer_region = static_cast<uint8_t*>(tp_recv_dev[slot]) +
+                                        (size_t)src_rank * tp_epoch_bytes;
+                    rt->launch(k_tp2_ar_add, ceil_div_u32(elems, 256), 1, 1, 256, 1, 1,
+                               src, peer_region, elems);
+                }
+                rt->sync();
+                opt.tp_peer->host_barrier(tp);
+            }
+        }
+    }
+
+    void tp2_allreduce_inplace_impl(void* local_dev, int M, int D) {
         if (opt.tp_size <= 1 || opt.tp_peer == nullptr) return;
         if (opt.tp_peer->p2p) {
             // Fast path M <= 16: single-kernel zero-host-sync GPU P2P BF16 AllReduce (0 rt->sync(), 0 host_barrier!).
@@ -2331,12 +2425,12 @@ struct MuseGlimmerModel::Impl {
                         rt->ccs_barrier_signal(ev0);
                         rt->bcs_wait(ev0);
                         rt->bcs_reset_event(ev0);
-                        rt->copy_bcs(tp_peer_recv[slot], tp_pack_local_dev, pb, ev_done, 0, nullptr);
+                        rt->copy_bcs(tp_peer_recv[1 - opt.tp_rank][slot], tp_pack_local_dev, pb, ev_done, 0, nullptr);
                         rt->ccs_wait(ev_done);
                         rt->ccs_reset_event(ev_done);
                     } else {
                         rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1,
-                                   src, tp_peer_recv[slot], nr, D);
+                                   src, tp_peer_recv[1 - opt.tp_rank][slot], nr, D);
                     }
                     rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
                                tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
@@ -2352,14 +2446,14 @@ struct MuseGlimmerModel::Impl {
                                                  std::to_string(packed_bytes) + " > " + std::to_string(tp_epoch_bytes) + ")");
                     }
                     rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)nr, 1, 1, 256, 1, 1,
-                               src, tp_peer_recv[slot], nr, D);
+                               src, tp_peer_recv[1 - opt.tp_rank][slot], nr, D);
                     rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
                                tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
                     rt->barrier(); // L1/L2 invalidate after peer P2P write to tp_recv_dev[slot]!
                     rt->launch(k_tp2_ar_unpack_add_i8, (uint32_t)nr, 1, 1, 256, 1, 1,
                                src, tp_recv_dev[slot], nr, D);
                 } else {
-                    rt->d2d(tp_peer_recv[slot], src, bytes);
+                    rt->d2d(tp_peer_recv[1 - opt.tp_rank][slot], src, bytes);
                     rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
                                tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
                     rt->barrier();
@@ -2374,10 +2468,10 @@ struct MuseGlimmerModel::Impl {
                 const size_t bytes = (size_t)elems * sizeof(uint16_t);
                 void* src = static_cast<uint8_t*>(local_dev) + (size_t)r0 * (size_t)D * sizeof(uint16_t);
                 const int slot = (int)((++tp_ar_seq) & 1ULL);
-                rt->d2h(tp_host_buf[slot], src, bytes);
+                rt->d2h(tp_host_buf[slot * opt.tp_size + opt.tp_rank], src, bytes);
                 rt->sync();
                 opt.tp_peer->host_barrier(2);
-                rt->h2d(tp_recv_dev[slot], tp_peer_host[slot], bytes);
+                rt->h2d(tp_recv_dev[slot], tp_peer_host[1 - opt.tp_rank][slot], bytes);
                 rt->launch(k_tp2_ar_add, ceil_div_u32(elems, 256), 1, 1, 256, 1, 1,
                            src, tp_recv_dev[slot], elems);
                 rt->sync();
@@ -2389,7 +2483,7 @@ struct MuseGlimmerModel::Impl {
     // Fused prefill TP=2 P2P AllReduce + centered sandwich RMSNorm (default INT8 g128 + full-speed BCS P2P DMA).
     bool tp2_prefill_ar_fused_sandwich(void* sub_out, void* residual, void* post_w, void* pre_w, void* norm_out,
                                        int M, int D, float post_eps, float pre_eps) {
-        if (opt.tp_size <= 1 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
+        if (opt.tp_size != 2 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
         if (D > 8192 || (D % 128) != 0) return false;
         if (k_tp2_ar_pack_i8_g128_p2p == nullptr || k_tp2_ar_unpack_add_i8_g128_post_pre_norm == nullptr) return false;
         const bool bcs_ok = use_bcs_ar && rt->has_copy_engine() && tp_pack_local_dev != nullptr;
@@ -2409,11 +2503,11 @@ struct MuseGlimmerModel::Impl {
                 rt->ccs_barrier_signal(ev0);
                 rt->bcs_wait(ev0);
                 rt->bcs_reset_event(ev0);
-                rt->copy_bcs(tp_peer_recv[slot], tp_pack_local_dev, pb, ev_done, 0, nullptr);
+                rt->copy_bcs(tp_peer_recv[1 - opt.tp_rank][slot], tp_pack_local_dev, pb, ev_done, 0, nullptr);
                 rt->ccs_wait(ev_done);
                 rt->ccs_reset_event(ev_done);
             } else {
-                rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, s_ptr, tp_peer_recv[slot], nr, D);
+                rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, s_ptr, tp_peer_recv[1 - opt.tp_rank][slot], nr, D);
             }
             rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
                        tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
@@ -2487,7 +2581,7 @@ struct MuseGlimmerModel::Impl {
                     const size_t off_s = si * slice_bytes;
                     ze_event_handle_t ev_c2b  = rt->copy_event((uint32_t)si);
                     ze_event_handle_t ev_done = (si + 1 == slices.size()) ? rt->copy_event(9) : nullptr;
-                    void* peer_s = static_cast<uint8_t*>(tp_peer_recv[slot]) + off_s;
+                    void* peer_s = static_cast<uint8_t*>(tp_peer_recv[1 - opt.tp_rank][slot]) + off_s;
                     if (use_i8) {
                         void* pack_s = static_cast<uint8_t*>(tp_pack_local_dev) + off_s;
                         rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)cnt, 1, 1, 256, 1, 1, src_s, pack_s, cnt, D);
@@ -2575,7 +2669,7 @@ struct MuseGlimmerModel::Impl {
     ) {
         if (out_actq_prepped) *out_actq_prepped = false;
         if (muse_tp_overlap_req_slices() < 0) return false;
-        if (opt.tp_size <= 1 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
+        if (opt.tp_size != 2 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
         if (!use_bcs_ar || !rt->has_copy_engine() || tp_pack_local_dev == nullptr) return false;
         if (M <= kMaxVerify || M > tp_max_rows || D > 8192 || (D % 128) != 0) return false;
         if (dpp.ldc != D || dpp.col_off != 0 || dpp.M != M || dpp.N != D) return false;
@@ -2626,7 +2720,7 @@ struct MuseGlimmerModel::Impl {
                            M, n_cnt, dpp.K, n_begin, dpp.ldc, dpp.col_off, dpp.apply_h128);
 
                 void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + cur_off;
-                void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + cur_off;
+                void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[1 - opt.tp_rank][slot]) + cur_off;
                 rt->launch(k_tp2_ar_pack_i8_g128_cols_p2p, (uint32_t)M, 1, 1, 128, 1, 1,
                            dpp.out, pack_dst, M, D, n_begin, n_cnt);
                 ze_event_handle_t ev_p = rt->copy_event((uint32_t)si);
@@ -2701,7 +2795,7 @@ struct MuseGlimmerModel::Impl {
                 const bool is_last = (si + 1 == slices.size());
                 void* s_ptr    = static_cast<uint8_t*>(dpp.out) + (size_t)r0 * (size_t)D * sizeof(uint16_t);
                 void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + cur_off;
-                void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + cur_off;
+                void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[1 - opt.tp_rank][slot]) + cur_off;
                 rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, s_ptr, pack_dst, nr, D);
                 ze_event_handle_t ev_p = rt->copy_event((uint32_t)si);
                 rt->ccs_barrier_signal(ev_p);
@@ -2797,7 +2891,7 @@ struct MuseGlimmerModel::Impl {
 
     bool muse_tp2_plan_mlp_strips(const MuseLayerWeights& lw, int layer_idx, int M, int D, Tp2MlpStripPlan& out) const {
         if (muse_tp_overlap_req_slices() < 0) return false;
-        if (opt.tp_size <= 1 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
+        if (opt.tp_size != 2 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
         if (!use_bcs_ar || !rt->has_copy_engine() || tp_pack_local_dev == nullptr) return false;
         if (M < 1024 || M > tp_max_rows || D > 8192 || (D % 128) != 0 || (inter_local % 128) != 0 || inter_local > 20480) return false;
         if (lw.fused_mlp_gu || lw.lora_scale != 0.0f || !exl3_dp_enabled || !exl3_dp.row_i8_enabled) return false;
@@ -2918,7 +3012,7 @@ struct MuseGlimmerModel::Impl {
         const MuseLayerWeights& lw, int layer_idx, int M, int q_dim, int D
     ) const {
         if (muse_tp_overlap_req_slices() < 0) return false;
-        if (opt.tp_size <= 1 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
+        if (opt.tp_size != 2 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
         if (!use_bcs_ar || !rt->has_copy_engine() || tp_pack_local_dev == nullptr) return false;
         if (M < 1024 || M > tp_max_rows || D > 8192 || (D % 128) != 0 || q_dim > 4096 || (q_dim % 128) != 0 || q_dim > D) return false;
         if (lw.kv_q4 || lw.fused_qkvg || lw.lora_scale != 0.0f) return false;
@@ -2982,7 +3076,7 @@ struct MuseGlimmerModel::Impl {
         if (out_mlp_prepped) *out_mlp_prepped = false;
         if (out_mlp_strips_predecoded) *out_mlp_strips_predecoded = false;
         if (muse_tp_overlap_req_slices() < 0) return false;
-        if (opt.tp_size <= 1 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
+        if (opt.tp_size != 2 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
         if (!use_bcs_ar || !rt->has_copy_engine() || tp_pack_local_dev == nullptr) return false;
         if (M < 1024 || M > tp_max_rows || D > 8192 || (D % 128) != 0 || q_dim > 4096 || (q_dim % 128) != 0) return false;
         if (lw.kv_q4 || lw.fused_qkvg || lw.lora_scale != 0.0f) return false;
@@ -3138,7 +3232,7 @@ struct MuseGlimmerModel::Impl {
             // 3+4. o_proj XMX GEMM + bit-exact TP2 AR per-128-group INT8 pack (256-GRF to avoid 128<->256 flush),
             //      then kick off asynchronous BCS P2P DMA while CCS runs slice si+1!
             void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + recs[si].byte_off;
-            void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + recs[si].byte_off;
+            void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[1 - opt.tp_rank][slot]) + recs[si].byte_off;
             rt->launch(exl3_dp.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
                        o_in.a_i8, o_in.sx, o_in.xhat,
                        o_strip, part.svh, sub_ptr,
@@ -3331,7 +3425,7 @@ struct MuseGlimmerModel::Impl {
             // 3+4. Full-N mlp_down XMX GEMM + bit-exact TP2 AR per-128-group INT8 pack (256-GRF to avoid 128<->256 flush),
             //      then kick off asynchronous BCS P2P DMA while CCS runs slice si+1!
             void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + recs[si].byte_off;
-            void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + recs[si].byte_off;
+            void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[1 - opt.tp_rank][slot]) + recs[si].byte_off;
             rt->launch(exl3_dp.gemm_i8_row, down_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
                        mp.silu_a_i8, silu_sx, silu_xhat,
                        mp.down_strip, dp.svh, sub_ptr,
@@ -3655,7 +3749,7 @@ struct MuseGlimmerModel::Impl {
                         rt->launch(k_q4_t16_xmx_m8x2_i8_bf16, ceil_div_u32(N, 32), 1, 1, 64, 1, 1,
                                    d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
                     }
-                } else if (!use_xmx_bf16 && !use_bf16_act && (K % 256) == 0 && (N % 16) == 0) {
+                } else if (!use_xmx_bf16 && !use_bf16_act && (K % lin.gs) == 0 && (N % 16) == 0) {
                     // The exact-QAT i8 XMX path (act-quant + gemv_2r/xmx_m16/m32 + dp_gemm) is
                     // gs-dynamic (power-of-two gs >= 32, K % gs == 0). Finer gs (16) falls through
                     // to the bf16-act q4 path below.
@@ -4150,7 +4244,7 @@ struct MuseGlimmerModel::Impl {
         }
         int next_global_idx = 0;
         const int q_row_off = opt.tp_rank * hq_local * HD;
-        const int kv_row_off = opt.tp_rank * hkv_local * HD;
+        const int kv_row_off = kv_head_base * HD;
         const int inter_off = opt.tp_rank * inter_local;
 
         for (int li = lb; li < le; ++li) {
@@ -5399,9 +5493,12 @@ struct MuseGlimmerModel::Impl {
                                                (D <= 8192) && ((D % 128) == 0) && (D >= 512) &&
                                                can_exl3_dp_i8_part(lw.mlp_gate, M, D, l) &&
                                                can_exl3_dp_i8_part(lw.mlp_up,   M, D, l);
-            const bool tp_can_fuse = (opt.tp_size > 1) && (opt.tp_peer != nullptr) && opt.tp_peer->p2p &&
+            const bool tp_can_fuse = (opt.tp_size == 2) && (opt.tp_peer != nullptr) && opt.tp_peer->p2p &&
                                      use_tp_fuse && (M <= kMaxVerify) && (D <= 8192) && ((D % 32) == 0) &&
                                      (k_tp2_ar_p2p_post_pre_norm != nullptr);
+            const bool tp4_can_fuse = (opt.tp_size == 4) && (opt.tp_peer != nullptr) && opt.tp_peer->p2p &&
+                                      use_tp_fuse && (M <= kMaxVerify) && (D <= 8192) && ((D % 32) == 0) &&
+                                      (k_tp4_ar_p2p_post_pre_norm != nullptr);
             const bool has_o_lora = (lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::OProj)].active());
             const bool o_fuse_norm = !next_mlp_i8 && !tp_can_fuse;
             int o_ar_rc = 0;
@@ -5484,6 +5581,14 @@ struct MuseGlimmerModel::Impl {
             exl3_mlp_rot_ready = false;
             if (o_ar_rc == 2) {
                 h_i8_valid = false;
+            } else if (tp4_can_fuse && !next_mlp_i8) {
+                if (!recording) ++tp_ar_seq;
+                const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
+                rt->launch(k_tp4_ar_p2p_post_pre_norm, (uint32_t)M, 1, 1, 256, 1, 1,
+                           d_res, d_sub_out, lw.post_attn_ln, lw.pre_ffn_ln, d_h,
+                           tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                           opt.tp_rank, opt.tp_size, M, D, slot_bf16_stride, cfg.post_norm_eps, cfg.rms_norm_eps, 1);
+                h_i8_valid = false;
             } else if (tp_can_fuse && !next_mlp_i8) {
                 if (!recording) ++tp_ar_seq;
                 const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
@@ -5530,7 +5635,7 @@ struct MuseGlimmerModel::Impl {
                                                      M, D, cfg.post_norm_eps, cfg.rms_norm_eps)) {
                 h_i8_valid = false;
             } else {
-                if (opt.tp_size > 1 && o_ar_rc == 0) tp2_allreduce_inplace(d_sub_out, M, D);
+                if (opt.tp_size > 1 && o_ar_rc == 0) tp_allreduce_inplace(d_sub_out, M, D);
                 if (next_mlp_i8) {
                     rt->launch(k_post_add_pre_norm_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                                d_res, d_sub_out, lw.post_attn_ln, lw.pre_ffn_ln, d_h,
@@ -5768,7 +5873,15 @@ struct MuseGlimmerModel::Impl {
                 const auto& next_lw = layers[idx + 1];
                 const bool can_fuse_qkvg_rot = use_ar_exl3_rot && !next_qkv_i8 && (M <= kMaxVerify) &&
                                                (D <= 8192) && ((D % 128) == 0) && can_exl3_quad_qkvg(next_lw);
-                if (tp_can_fuse && !next_qkv_i8) {
+                if (tp4_can_fuse && !next_qkv_i8) {
+                    if (!recording) ++tp_ar_seq;
+                    const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
+                    rt->launch(k_tp4_ar_p2p_post_pre_norm, (uint32_t)M, 1, 1, 256, 1, 1,
+                               d_res, d_sub_out, lw.post_ffn_ln, next_lw.input_ln, d_h,
+                               tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                               opt.tp_rank, opt.tp_size, M, D, slot_bf16_stride, cfg.post_norm_eps, cfg.rms_norm_eps, 1);
+                    h_i8_valid = false;
+                } else if (tp_can_fuse && !next_qkv_i8) {
                     if (!recording) ++tp_ar_seq;
                     const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
                     if (can_fuse_qkvg_rot && !use_tp_wire_i8 && k_tp2_ar_p2p_post_pre_norm_exl3_rot_asum != nullptr) {
@@ -5819,7 +5932,7 @@ struct MuseGlimmerModel::Impl {
                                                          M, D, cfg.post_norm_eps, cfg.rms_norm_eps)) {
                     h_i8_valid = false;
                 } else {
-                    if (opt.tp_size > 1 && mlp_ar_rc == 0) tp2_allreduce_inplace(d_sub_out, M, D);
+                    if (opt.tp_size > 1 && mlp_ar_rc == 0) tp_allreduce_inplace(d_sub_out, M, D);
                     if (next_qkv_i8) {
                         rt->launch(k_post_add_pre_norm_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                                    d_res, d_sub_out, lw.post_ffn_ln, next_lw.input_ln, d_h,
@@ -5834,7 +5947,15 @@ struct MuseGlimmerModel::Impl {
                     }
                 }
             } else {
-                if (tp_can_fuse && le == cfg.num_hidden_layers && final_norm != nullptr) {
+                if (tp4_can_fuse && le == cfg.num_hidden_layers && final_norm != nullptr) {
+                    if (!recording) ++tp_ar_seq;
+                    const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
+                    rt->launch(k_tp4_ar_p2p_post_pre_norm, (uint32_t)M, 1, 1, 256, 1, 1,
+                               d_res, d_sub_out, lw.post_ffn_ln, final_norm, d_h,
+                               tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                               opt.tp_rank, opt.tp_size, M, D, slot_bf16_stride, cfg.post_norm_eps, cfg.rms_norm_eps, 0);
+                    final_norm_done = true;
+                } else if (tp_can_fuse && le == cfg.num_hidden_layers && final_norm != nullptr) {
                     if (!recording) ++tp_ar_seq;
                     const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
                     ze_kernel_handle_t k_ar_fuse = (use_tp_wire_i8 && k_tp2_ar_p2p_i8_g32_post_pre_norm)
@@ -5846,7 +5967,7 @@ struct MuseGlimmerModel::Impl {
                                opt.tp_rank, M, D, slot_bf16_stride, cfg.post_norm_eps, cfg.rms_norm_eps, 0);
                     final_norm_done = true;
                 } else {
-                    if (opt.tp_size > 1 && mlp_ar_rc == 0) tp2_allreduce_inplace(d_sub_out, M, D);
+                    if (opt.tp_size > 1 && mlp_ar_rc == 0) tp_allreduce_inplace(d_sub_out, M, D);
                     rt->launch(k_post_add, (uint32_t)M, 1, 1, 256, 1, 1,
                                d_res, d_sub_out, lw.post_ffn_ln, M, D, cfg.post_norm_eps);
                 }
@@ -6845,7 +6966,7 @@ struct MuseGlimmerModel::Impl {
                 if (!did_df_s2_o_fused) {
                     launch_linear_bf16(dl.o_proj, df.d_attn_o, df.d_o, B, -1, "df_o", false);
                 }
-                if (df.tp_sharded) tp2_allreduce_inplace(df.d_o, B, D);
+                if (df.tp_sharded) tp_allreduce_inplace(df.d_o, B, D);
 
                 void* attn_res = df.d_o;
                 if (dl.attn_conv.present) {
@@ -6924,7 +7045,7 @@ struct MuseGlimmerModel::Impl {
                         launch_linear_bf16(dl.mlp_down, df.d_mlp_act, df.d_mlp_out, B, -1, "df_mlp_down", false);
                     }
                 }
-                if (df.tp_sharded) tp2_allreduce_inplace(df.d_mlp_out, B, D);
+                if (df.tp_sharded) tp_allreduce_inplace(df.d_mlp_out, B, D);
 
                 void* mlp_res = df.d_mlp_out;
                 if (dl.mlp_conv.present) {
@@ -7075,40 +7196,44 @@ struct MuseGlimmerModel::Impl {
             const size_t sel_b = (size_t)k * (size_t)rank * sizeof(uint16_t);
             if (shard_b + sel_b > 2 * tp_slot_bytes)
                 throw std::runtime_error("MuseDFlash TP batch: shard exceeds peer staging slab");
-            if (opt.tp_rank == 1) {
-                // Publish shard + sel_h (empty on rank 1: sel_hidden_proj is rank-0 only)
-                // into rank 0's host slab, then wait for the merge to finish reading.
-                // Host slabs are now allocated unconditionally (init_tp2_buffers), so
-                // this exchange works under both P2P and non-P2P paths.
-                if (opt.tp_peer->rank_host[0] == nullptr) {
+            if (opt.tp_rank != 0) {
+                // Publish shard + sel_h (empty on non-zero ranks: sel_hidden_proj
+                // is rank-0 only) into this rank's own host slab, then wait for
+                // the merge to finish reading. Host slabs are allocated
+                // unconditionally (init_tp2_buffers), so this exchange works
+                // under both P2P and non-P2P paths.
+                if (opt.tp_peer->rank_host[opt.tp_rank] == nullptr) {
                     throw std::runtime_error("MuseDFlash TP batch: peer rank_host slab missing");
                 }
-                std::memcpy(opt.tp_peer->rank_host[0], out_unary_shards.data(), shard_b);
-                std::memcpy(static_cast<uint8_t*>(opt.tp_peer->rank_host[0]) + shard_b,
+                std::memcpy(opt.tp_peer->rank_host[opt.tp_rank], out_unary_shards.data(), shard_b);
+                std::memcpy(static_cast<uint8_t*>(opt.tp_peer->rank_host[opt.tp_rank]) + shard_b,
                             df.h_sel_h, sel_b);
                 std::atomic_thread_fence(std::memory_order_release);
-                opt.tp_peer->host_barrier(2);
-                opt.tp_peer->host_barrier(2);
+                opt.tp_peer->host_barrier(opt.tp_size);
+                opt.tp_peer->host_barrier(opt.tp_size);
             } else {
-                // Rank 0: wait for rank 1's publish and merge the shards into
-                // out_unary_shards. The candidate-selector walk itself is left to
-                // the caller (propose_batch) so job.sampler advances exactly once
-                // per chunk; running it here too would double-advance the RNG.
-                opt.tp_peer->host_barrier(2);
-                std::vector<MuseGlimmerTopKRow> peer_shard(out_unary_shards.size());
-                if (opt.tp_peer->rank_host[0] == nullptr) {
-                    throw std::runtime_error("MuseDFlash TP batch: own rank_host slab missing");
+                // Rank 0: wait for all peers' publishes and fold-merge the shards
+                // into out_unary_shards. The candidate-selector walk itself is
+                // left to the caller (propose_batch) so job.sampler advances
+                // exactly once per chunk; running it here too would double-advance
+                // the RNG.
+                opt.tp_peer->host_barrier(opt.tp_size);
+                std::vector<MuseGlimmerTopKRow> merged = out_unary_shards;
+                for (int r = 1; r < opt.tp_size; ++r) {
+                    if (opt.tp_peer->rank_host[r] == nullptr) {
+                        throw std::runtime_error("MuseDFlash TP batch: peer rank_host slab missing");
+                    }
+                    std::vector<MuseGlimmerTopKRow> peer_shard(out_unary_shards.size());
+                    std::memcpy(peer_shard.data(), opt.tp_peer->rank_host[r], shard_b);
+                    for (size_t e = 0; e < merged.size(); ++e)
+                        merged[e] = merge_tp2_topk_row(merged[e], peer_shard[e]);
                 }
-                std::memcpy(peer_shard.data(), opt.tp_peer->rank_host[0], shard_b);
-                std::vector<MuseGlimmerTopKRow> merged(out_unary_shards.size());
-                for (size_t e = 0; e < out_unary_shards.size(); ++e)
-                    merged[e] = merge_tp2_topk_row(out_unary_shards[e], peer_shard[e]);
                 out_unary_shards = std::move(merged);
-                // Rank 0's own sel_h rows are the selector input (rank 1 never computes
-                // them — sel_hidden_proj is rank-0 only).
+                // Rank 0's own sel_h rows are the selector input (non-zero ranks
+                // never compute them — sel_hidden_proj is rank-0 only).
                 out_sel_h.assign(df.h_sel_h, df.h_sel_h + (size_t)k * (size_t)rank);
-                // Release rank 1 (it may reuse the slab for the next proposal round).
-                opt.tp_peer->host_barrier(2);
+                // Release all peers (they may reuse the slab for the next proposal round).
+                opt.tp_peer->host_barrier(opt.tp_size);
             }
         }
     }
@@ -7293,8 +7418,8 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     // MUSE_TP2_BATCH: batching runs on 1 GPU or TP2 (both ranks hold the full layer
     // stack with per-rank KV/vocab shards; the pipeline facade drives both ranks).
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
-        (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
-        throw std::invalid_argument("batching requires a full GPU model (1x GPU or TP=2) and 2..32 slots");
+        (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2 && opt_.tp_size != 4) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
+        throw std::invalid_argument("batching requires a full GPU model (1x GPU or TP=2/4) and 2..32 slots");
     d.positions.assign((size_t)d.slots, 0);
     d.df_positions.assign((size_t)d.slots, 0);
     d.lb = lb_;
@@ -7308,26 +7433,32 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     d.use_tp_wire_i8  = env_flag_on("XE_MUSE_TP_WIRE_I8");
     d.use_df_tp       = false;
 
-    if (opt_.tp_size != 1 && opt_.tp_size != 2) {
-        throw std::runtime_error("MuseGlimmer: tp_size must be 1 or 2");
+    if (opt_.tp_size != 1 && opt_.tp_size != 2 && opt_.tp_size != 4) {
+        throw std::runtime_error("MuseGlimmer: tp_size must be 1, 2 or 4");
     }
     if ((cfg_.num_attention_heads % opt_.tp_size) != 0 ||
-        (cfg_.num_key_value_heads % opt_.tp_size) != 0 ||
         (cfg_.intermediate_size % opt_.tp_size) != 0) {
         throw std::runtime_error("MuseGlimmer: model dims not divisible by tp_size=" + std::to_string(opt_.tp_size));
     }
     d.hq_local = cfg_.num_attention_heads / opt_.tp_size;
-    d.hkv_local = cfg_.num_key_value_heads / opt_.tp_size;
+    // KV-head replication: when Hkv % tp != 0 (Hkv=2, tp=4), each rank owns
+    // ceil(Hkv/tp) heads; ranks sharing a head read the same global rows.
+    // kv_head_base = (rank * hq_local) / (Hq / Hkv) maps the rank's first
+    // query head to its KV head (ranks 0,1 -> head 0; 2,3 -> head 1 at tp=4).
+    d.hkv_local = (cfg_.num_key_value_heads + opt_.tp_size - 1) / opt_.tp_size;
+    d.kv_head_base = (opt_.tp_rank * d.hq_local) / (cfg_.num_attention_heads / cfg_.num_key_value_heads);
     d.inter_local = cfg_.intermediate_size / opt_.tp_size;
     if (opt_.tp_size == 1) {
         d.v_off = 0;
         d.v_local = cfg_.vocab_size;
     } else {
-        const int half_v = (cfg_.quant_format == MuseQuantFormat::EXL3_MUL1)
-                               ? (((cfg_.vocab_size / 2 + 127) / 128) * 128)
-                               : ((cfg_.vocab_size + 1) / 2);
-        d.v_off = (opt_.tp_rank == 0) ? 0 : half_v;
-        d.v_local = (opt_.tp_rank == 0) ? half_v : (cfg_.vocab_size - half_v);
+        // Vocab chunking: split into tp_size contiguous chunks, 128-aligned
+        // for EXL3_MUL1 (chunk boundaries rounded up to 128).
+        const int chunk = (cfg_.quant_format == MuseQuantFormat::EXL3_MUL1)
+                              ? (((cfg_.vocab_size / opt_.tp_size + 127) / 128) * 128)
+                              : ((cfg_.vocab_size + opt_.tp_size - 1) / opt_.tp_size);
+        d.v_off = opt_.tp_rank * chunk;
+        d.v_local = std::min(chunk, cfg_.vocab_size - d.v_off);
     }
     // SWA ring_cap = sliding_window + prefill_chunk_cap guarantees:
     //   1) Chunked prefill of up to prefill_chunk_cap rows never overwrites keys needed by early rows of the chunk.
@@ -7378,8 +7509,8 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
     // MUSE_TP2_BATCH: batching runs on 1 GPU or TP2 (both ranks hold the full layer
     // stack with per-rank KV/vocab shards; the pipeline facade drives both ranks).
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
-        (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
-        throw std::invalid_argument("batching requires a full GPU model (1x GPU or TP=2) and 2..32 slots");
+        (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2 && opt_.tp_size != 4) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
+        throw std::invalid_argument("batching requires a full GPU model (1x GPU or TP=2/4) and 2..32 slots");
     d.positions.assign((size_t)d.slots, 0);
     d.df_positions.assign((size_t)d.slots, 0);
     d.lb = lb_;
@@ -7393,26 +7524,32 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
     d.use_tp_wire_i8  = env_flag_on("XE_MUSE_TP_WIRE_I8");
     d.use_df_tp       = false;
 
-    if (opt_.tp_size != 1 && opt_.tp_size != 2) {
-        throw std::runtime_error("MuseGlimmer: tp_size must be 1 or 2");
+    if (opt_.tp_size != 1 && opt_.tp_size != 2 && opt_.tp_size != 4) {
+        throw std::runtime_error("MuseGlimmer: tp_size must be 1, 2 or 4");
     }
     if ((cfg_.num_attention_heads % opt_.tp_size) != 0 ||
-        (cfg_.num_key_value_heads % opt_.tp_size) != 0 ||
         (cfg_.intermediate_size % opt_.tp_size) != 0) {
         throw std::runtime_error("MuseGlimmer: model dims not divisible by tp_size=" + std::to_string(opt_.tp_size));
     }
     d.hq_local = cfg_.num_attention_heads / opt_.tp_size;
-    d.hkv_local = cfg_.num_key_value_heads / opt_.tp_size;
+    // KV-head replication: when Hkv % tp != 0 (Hkv=2, tp=4), each rank owns
+    // ceil(Hkv/tp) heads; ranks sharing a head read the same global rows.
+    // kv_head_base = (rank * hq_local) / (Hq / Hkv) maps the rank's first
+    // query head to its KV head (ranks 0,1 -> head 0; 2,3 -> head 1 at tp=4).
+    d.hkv_local = (cfg_.num_key_value_heads + opt_.tp_size - 1) / opt_.tp_size;
+    d.kv_head_base = (opt_.tp_rank * d.hq_local) / (cfg_.num_attention_heads / cfg_.num_key_value_heads);
     d.inter_local = cfg_.intermediate_size / opt_.tp_size;
     if (opt_.tp_size == 1) {
         d.v_off = 0;
         d.v_local = cfg_.vocab_size;
     } else {
-        const int half_v = (cfg_.quant_format == MuseQuantFormat::EXL3_MUL1)
-                               ? (((cfg_.vocab_size / 2 + 127) / 128) * 128)
-                               : ((cfg_.vocab_size + 1) / 2);
-        d.v_off = (opt_.tp_rank == 0) ? 0 : half_v;
-        d.v_local = (opt_.tp_rank == 0) ? half_v : (cfg_.vocab_size - half_v);
+        // Vocab chunking: split into tp_size contiguous chunks, 128-aligned
+        // for EXL3_MUL1 (chunk boundaries rounded up to 128).
+        const int chunk = (cfg_.quant_format == MuseQuantFormat::EXL3_MUL1)
+                              ? (((cfg_.vocab_size / opt_.tp_size + 127) / 128) * 128)
+                              : ((cfg_.vocab_size + opt_.tp_size - 1) / opt_.tp_size);
+        d.v_off = opt_.tp_rank * chunk;
+        d.v_local = std::min(chunk, cfg_.vocab_size - d.v_off);
     }
     const bool full_1slot = (d.slots == 1 && lb_ == 0 && le_ == cfg_.num_hidden_layers);
     const bool roomy_tp_batch = (opt_.tp_size >= 2 && lb_ == 0 && le_ == cfg_.num_hidden_layers &&
@@ -9061,9 +9198,13 @@ std::string MuseGlimmerModel::describe() const {
 
 class MuseGlimmerTpWorkers {
 public:
-    explicit MuseGlimmerTpWorkers(Dsv41EpPeer* peer) : peer_(peer) {
-        for (int r = 0; r < 2; ++r) {
-            threads_[r] = std::thread([this, r] { loop(r); });
+    MuseGlimmerTpWorkers(Dsv41EpPeer* peer, int n_workers)
+        : peer_(peer), n_(std::max(1, n_workers)) {
+        jobs_.resize((size_t)n_);
+        errs_.resize((size_t)n_);
+        threads_.reserve((size_t)n_);
+        for (int r = 0; r < n_; ++r) {
+            threads_.emplace_back([this, r] { loop(r); });
         }
     }
     ~MuseGlimmerTpWorkers() {
@@ -9073,25 +9214,25 @@ public:
             ++gen_;
         }
         cv_.notify_all();
-        for (int r = 0; r < 2; ++r) {
-            if (threads_[r].joinable()) threads_[r].join();
+        for (auto& t : threads_) {
+            if (t.joinable()) t.join();
         }
     }
-    void run(std::function<void()> j0, std::function<void()> j1) {
+    void run(std::vector<std::function<void()>>& rank_jobs) {
         {
             std::lock_guard<std::mutex> lk(mu_);
-            jobs_[0] = std::move(j0);
-            jobs_[1] = std::move(j1);
-            errs_[0] = nullptr;
-            errs_[1] = nullptr;
+            for (int r = 0; r < n_; ++r) {
+                jobs_[(size_t)r] = (r < (int)rank_jobs.size()) ? std::move(rank_jobs[(size_t)r]) : std::function<void()>{};
+                errs_[(size_t)r] = nullptr;
+            }
             done_ = 0;
             ++gen_;
         }
         cv_.notify_all();
         std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [&] { return done_ == 2; });
-        for (int r = 0; r < 2; ++r) {
-            if (errs_[r]) std::rethrow_exception(errs_[r]);
+        done_cv_.wait(lk, [&] { return done_ == n_; });
+        for (int r = 0; r < n_; ++r) {
+            if (errs_[(size_t)r]) std::rethrow_exception(errs_[(size_t)r]);
         }
     }
 
@@ -9105,28 +9246,29 @@ private:
                 cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
                 if (stop_) return;
                 seen = gen_;
-                fn = std::move(jobs_[r]);
+                fn = std::move(jobs_[(size_t)r]);
             }
             try {
                 if (fn) fn();
             } catch (...) {
                 if (peer_) peer_->notify_failure();
                 std::lock_guard<std::mutex> lk(mu_);
-                errs_[r] = std::current_exception();
+                errs_[(size_t)r] = std::current_exception();
             }
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (++done_ == 2) done_cv_.notify_one();
+                if (++done_ == n_) done_cv_.notify_one();
             }
         }
     }
 
     Dsv41EpPeer* peer_ = nullptr;
+    int n_ = 1;
     std::mutex mu_;
     std::condition_variable cv_, done_cv_;
-    std::thread threads_[2];
-    std::function<void()> jobs_[2];
-    std::exception_ptr errs_[2];
+    std::vector<std::thread> threads_;
+    std::vector<std::function<void()>> jobs_;
+    std::vector<std::exception_ptr> errs_;
     uint64_t gen_ = 0;
     int done_ = 0;
     bool stop_ = false;
@@ -9217,36 +9359,40 @@ MuseGlimmerPipeline::MuseGlimmerPipeline(const std::string& model_dir, const Mus
         if (devs.empty()) devs = {opt_.model.device};
     }
 
-    // --tp 2 across 2 GPUs
+    // --tp 2 or --tp 4 across tp GPUs
     if (opt_.tp > 1) {
-        if (opt_.tp != 2 || devs.size() < 2) {
-            throw std::runtime_error("MuseGlimmer --tp 2 requires at least 2 Level Zero GPUs");
+        if ((opt_.tp != 2 && opt_.tp != 4) || devs.size() < (size_t)opt_.tp) {
+            throw std::runtime_error("MuseGlimmer --tp 2/4 requires at least tp Level Zero GPUs");
         }
         tp_mode_ = true;
-        runtimes_.push_back(std::make_unique<L0Runtime>(devs[0]));
-        runtimes_.push_back(std::make_unique<L0Runtime>(devs[1], runtimes_[0]->context_));
-        if (opt_.force_spirv) {
-            runtimes_[0]->force_spirv_ = true;
-            runtimes_[1]->force_spirv_ = true;
+        for (int r = 0; r < opt_.tp; ++r) {
+            ze_context_handle_t shared_ctx = (r == 0) ? nullptr : runtimes_[0]->context_;
+            runtimes_.push_back(std::make_unique<L0Runtime>(devs[(size_t)r], shared_ctx));
+            if (opt_.force_spirv) runtimes_.back()->force_spirv_ = true;
         }
         const bool no_p2p = env_flag_on("XE_TP_NO_P2P");
-        tp_peer_.size = 2;
-        tp_peer_.p2p = !no_p2p && L0Runtime::can_access_peer(*runtimes_[0], *runtimes_[1]) &&
-                       L0Runtime::can_access_peer(*runtimes_[1], *runtimes_[0]);
-        tp_workers_ = std::make_unique<MuseGlimmerTpWorkers>(&tp_peer_);
+        tp_peer_.size = opt_.tp;
+        tp_peer_.p2p = !no_p2p;
+        for (int a = 0; a < opt_.tp && tp_peer_.p2p; ++a) {
+            for (int b = 0; b < opt_.tp && tp_peer_.p2p; ++b) {
+                if (a != b && !L0Runtime::can_access_peer(*runtimes_[(size_t)a], *runtimes_[(size_t)b])) {
+                    tp_peer_.p2p = false;
+                }
+            }
+        }
+        tp_workers_ = std::make_unique<MuseGlimmerTpWorkers>(&tp_peer_, opt_.tp);
 
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < opt_.tp; ++r) {
             MuseGlimmerOptions mo = opt_.model;
             mo.device = devs[(size_t)r];
             mo.layer_begin = 0;
             mo.layer_end = cfg.num_hidden_layers;
-            mo.tp_size = 2;
+            mo.tp_size = opt_.tp;
             mo.tp_rank = r;
             mo.tp_peer = &tp_peer_;
             stages_.push_back(std::make_unique<MuseGlimmerModel>(*runtimes_[(size_t)r], model_dir, mo));
         }
-        stages_[0]->link_tp_peers();
-        stages_[1]->link_tp_peers();
+        for (auto& st : stages_) st->link_tp_peers();
         return;
     }
 
@@ -9383,8 +9529,8 @@ void MuseGlimmerPipeline::release_pinned() {
     decode_pinned_elems_ = 0;
 }
 
-void MuseGlimmerPipeline::tp_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job) {
-    tp_workers_->run(std::move(rank0_job), std::move(rank1_job));
+void MuseGlimmerPipeline::tp_parallel(std::vector<std::function<void()>>& rank_jobs) {
+    tp_workers_->run(rank_jobs);
 }
 
 int MuseGlimmerPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits,
@@ -9395,12 +9541,19 @@ int MuseGlimmerPipeline::forward(const std::vector<int32_t>& tokens, int pos, st
         if (logits != nullptr && !skip_logits) {
             logits->resize((size_t)nrows * (size_t)config().vocab_size);
         }
-        int tok0 = -1, tok1 = -1;
-        tp_parallel(
-            [&] { tok0 = stages_[0]->forward(tokens, pos, logits, all_logits, skip_logits, vision); },
-            [&] { tok1 = stages_[1]->forward(tokens, pos, logits, all_logits, skip_logits, vision); });
+        std::vector<int> toks(stages_.size(), -1);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { toks[r] = stages_[r]->forward(tokens, pos, logits, all_logits, skip_logits, vision); });
+        }
+        tp_parallel(jobs);
         if (skip_logits) return -1;
-        return (stages_[1]->last_argmax_val() > stages_[0]->last_argmax_val()) ? tok1 : tok0;
+        size_t best = 0;
+        for (size_t r = 1; r < stages_.size(); ++r) {
+            if (stages_[r]->last_argmax_val() > stages_[best]->last_argmax_val()) best = r;
+        }
+        return toks[best];
     }
     if (stages_.size() == 1) {
         return stages_[0]->forward(tokens, pos, logits, all_logits, skip_logits, vision);
@@ -9451,14 +9604,22 @@ void MuseGlimmerPipeline::decode_verify_block(const std::vector<int32_t>& tokens
 void MuseGlimmerPipeline::forward_argmax_rows(const std::vector<int32_t>& tokens, int pos,
                                               std::vector<int>& out_toks) {
     if (tp_mode_) {
-        std::vector<int> t0, t1;
-        std::vector<float> v0, v1;
-        tp_parallel(
-            [&] { stages_[0]->forward_argmax_rows(tokens, pos, nullptr, t0, &v0); },
-            [&] { stages_[1]->forward_argmax_rows(tokens, pos, nullptr, t1, &v1); });
-        out_toks.resize(t0.size());
-        for (size_t i = 0; i < t0.size(); ++i) {
-            out_toks[i] = (v1[i] > v0[i]) ? t1[i] : t0[i];
+        const size_t nr = stages_.size();
+        std::vector<std::vector<int>> ts(nr);
+        std::vector<std::vector<float>> vs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->forward_argmax_rows(tokens, pos, nullptr, ts[r], &vs[r]); });
+        }
+        tp_parallel(jobs);
+        out_toks.resize(ts[0].size());
+        for (size_t i = 0; i < ts[0].size(); ++i) {
+            size_t best = 0;
+            for (size_t r = 1; r < nr; ++r) {
+                if (vs[r][i] > vs[best][i]) best = r;
+            }
+            out_toks[i] = ts[best][i];
         }
         return;
     }
@@ -9483,12 +9644,20 @@ void MuseGlimmerPipeline::forward_topk(const std::vector<int32_t>& tokens, int p
                                        std::vector<MuseGlimmerTopKRow>& out_rows,
                                        const MuseGlimmerVisionContext* vision) {
     if (tp_mode_) {
-        std::vector<MuseGlimmerTopKRow> r0, r1;
-        tp_parallel(
-            [&] { stages_[0]->forward_topk(tokens, pos, nullptr, all_rows, r0, vision); },
-            [&] { stages_[1]->forward_topk(tokens, pos, nullptr, all_rows, r1, vision); });
-        out_rows.resize(r0.size());
-        for (size_t i = 0; i < r0.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        const size_t nr = stages_.size();
+        std::vector<std::vector<MuseGlimmerTopKRow>> rs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->forward_topk(tokens, pos, nullptr, all_rows, rs[r], vision); });
+        }
+        tp_parallel(jobs);
+        out_rows.resize(rs[0].size());
+        for (size_t i = 0; i < rs[0].size(); ++i) {
+            MuseGlimmerTopKRow m = rs[0][i];
+            for (size_t r = 1; r < nr; ++r) m = merge_tp2_topk_row(m, rs[r][i]);
+            out_rows[i] = std::move(m);
+        }
         return;
     }
     if (stages_.size() == 1) {
@@ -9516,29 +9685,41 @@ void MuseGlimmerPipeline::reset_slot_kv(int slot) {
 bool MuseGlimmerPipeline::kv_zc_enabled() const { return stages_.at(0)->kv_zc_enabled(); }
 size_t MuseGlimmerPipeline::zc_try_attach_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int sys_prefix_tokens) {
     if (!tp_mode_) return stages_.at(0)->zc_try_attach_prefix(slot, prompt_tokens, sys_prefix_tokens);
-    size_t h0 = 0, h1 = 0;
-    tp_parallel(
-        [&] { h0 = stages_[0]->zc_try_attach_prefix(slot, prompt_tokens, sys_prefix_tokens); },
-        [&] { h1 = stages_[1]->zc_try_attach_prefix(slot, prompt_tokens, sys_prefix_tokens); });
-    return std::min(h0, h1);
+    std::vector<size_t> hs(stages_.size(), 0);
+    std::vector<std::function<void()>> jobs;
+    jobs.reserve(stages_.size());
+    for (size_t r = 0; r < stages_.size(); ++r) {
+        jobs.emplace_back([&, r] { hs[r] = stages_[r]->zc_try_attach_prefix(slot, prompt_tokens, sys_prefix_tokens); });
+    }
+    tp_parallel(jobs);
+    return *std::min_element(hs.begin(), hs.end());
 }
 void MuseGlimmerPipeline::zc_publish_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int full_end_tokens) {
     if (!tp_mode_) { stages_.at(0)->zc_publish_prefix(slot, prompt_tokens, full_end_tokens); return; }
-    tp_parallel(
-        [&] { stages_[0]->zc_publish_prefix(slot, prompt_tokens, full_end_tokens); },
-        [&] { stages_[1]->zc_publish_prefix(slot, prompt_tokens, full_end_tokens); });
+    std::vector<std::function<void()>> jobs;
+    jobs.reserve(stages_.size());
+    for (size_t r = 0; r < stages_.size(); ++r) {
+        jobs.emplace_back([&, r] { stages_[r]->zc_publish_prefix(slot, prompt_tokens, full_end_tokens); });
+    }
+    tp_parallel(jobs);
 }
 void MuseGlimmerPipeline::zc_prepare_slot_write(int slot, int start_pos, int end_pos) {
     if (!tp_mode_) { stages_.at(0)->zc_prepare_slot_write(slot, start_pos, end_pos); return; }
-    tp_parallel(
-        [&] { stages_[0]->zc_prepare_slot_write(slot, start_pos, end_pos); },
-        [&] { stages_[1]->zc_prepare_slot_write(slot, start_pos, end_pos); });
+    std::vector<std::function<void()>> jobs;
+    jobs.reserve(stages_.size());
+    for (size_t r = 0; r < stages_.size(); ++r) {
+        jobs.emplace_back([&, r] { stages_[r]->zc_prepare_slot_write(slot, start_pos, end_pos); });
+    }
+    tp_parallel(jobs);
 }
 void MuseGlimmerPipeline::zc_release_slot(int slot) {
     if (!tp_mode_) { stages_.at(0)->zc_release_slot(slot); return; }
-    tp_parallel(
-        [&] { stages_[0]->zc_release_slot(slot); },
-        [&] { stages_[1]->zc_release_slot(slot); });
+    std::vector<std::function<void()>> jobs;
+    jobs.reserve(stages_.size());
+    for (size_t r = 0; r < stages_.size(); ++r) {
+        jobs.emplace_back([&, r] { stages_[r]->zc_release_slot(slot); });
+    }
+    tp_parallel(jobs);
 }
 uint64_t MuseGlimmerPipeline::zc_cache_bytes() const {
     uint64_t b = 0;
@@ -9550,9 +9731,7 @@ void MuseGlimmerPipeline::zc_log_stats(const char* tag) const {
 }
 void MuseGlimmerPipeline::layout(std::vector<Span> spans) {
     if (tp_mode_) {
-        auto spans1 = spans;
-        stages_[0]->layout(std::move(spans));
-        stages_[1]->layout(std::move(spans1));
+        for (auto& st : stages_) st->layout(spans);
         return;
     }
     stages_.at(0)->layout(std::move(spans));
@@ -9573,21 +9752,23 @@ void MuseGlimmerPipeline::prefill_batch(Span part, const std::vector<int32_t>& i
         forward_topk(ids, part.position, false, rows, vision);
     } else {
         rows.clear();
-        tp_parallel(
-            [&] {
-                L0Runtime::DmaUnwindGuard guard(*runtimes_[0]);
-                stages_[0]->forward(ids, part.position, nullptr, false, true, vision);
-                stages_[0]->sync_device();
-            },
-            [&] {
-                L0Runtime::DmaUnwindGuard guard(*runtimes_[1]);
-                stages_[1]->forward(ids, part.position, nullptr, false, true, vision);
-                stages_[1]->sync_device();
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] {
+                L0Runtime::DmaUnwindGuard guard(*runtimes_[r]);
+                stages_[r]->forward(ids, part.position, nullptr, false, true, vision);
+                stages_[r]->sync_device();
             });
+        }
+        tp_parallel(jobs);
     }
-    tp_parallel(
-        [&] { stages_[0]->finish_prefill_batch(part, total, capture_dflash_full, dflash_target_pos); },
-        [&] { stages_[1]->finish_prefill_batch(part, total, capture_dflash_full, dflash_target_pos); });
+    std::vector<std::function<void()>> jobs;
+    jobs.reserve(stages_.size());
+    for (size_t r = 0; r < stages_.size(); ++r) {
+        jobs.emplace_back([&, r] { stages_[r]->finish_prefill_batch(part, total, capture_dflash_full, dflash_target_pos); });
+    }
+    tp_parallel(jobs);
     if (has_dflash()) stages_[0]->dflash_observe_tokens(ids.data(), (int)ids.size());
 }
 void MuseGlimmerPipeline::prefill_batch_multi(const std::vector<PrefillSpanReq>& reqs,
@@ -9599,17 +9780,27 @@ void MuseGlimmerPipeline::prefill_batch_multi(const std::vector<PrefillSpanReq>&
         return;
     }
     stages_[0]->validate_prefill_batch_multi(reqs, ids);
-    std::vector<MuseGlimmerTopKRow> r0, r1;
-    std::vector<int> i0, i1;
-    tp_parallel(
-        [&] { stages_[0]->forward_prefill_multi(reqs, ids, r0, i0); },
-        [&] { stages_[1]->forward_prefill_multi(reqs, ids, r1, i1); });
-    fin_indices = std::move(i0);
-    fin_rows.resize(r0.size());
-    for (size_t k = 0; k < r0.size(); ++k) fin_rows[k] = merge_tp2_topk_row(r0[k], r1[k]);
-    tp_parallel(
-        [&] { stages_[0]->finish_prefill_batch_multi(reqs); },
-        [&] { stages_[1]->finish_prefill_batch_multi(reqs); });
+    const size_t nr = stages_.size();
+    std::vector<std::vector<MuseGlimmerTopKRow>> rs(nr);
+    std::vector<std::vector<int>> is(nr);
+    std::vector<std::function<void()>> jobs;
+    jobs.reserve(nr);
+    for (size_t r = 0; r < nr; ++r) {
+        jobs.emplace_back([&, r] { stages_[r]->forward_prefill_multi(reqs, ids, rs[r], is[r]); });
+    }
+    tp_parallel(jobs);
+    fin_indices = std::move(is[0]);
+    fin_rows.resize(rs[0].size());
+    for (size_t k = 0; k < rs[0].size(); ++k) {
+        MuseGlimmerTopKRow m = rs[0][k];
+        for (size_t r = 1; r < nr; ++r) m = merge_tp2_topk_row(m, rs[r][k]);
+        fin_rows[k] = std::move(m);
+    }
+    jobs.clear();
+    for (size_t r = 0; r < nr; ++r) {
+        jobs.emplace_back([&, r] { stages_[r]->finish_prefill_batch_multi(reqs); });
+    }
+    tp_parallel(jobs);
     if (has_dflash()) stages_[0]->dflash_observe_tokens(ids.data(), (int)ids.size());
 }
 void MuseGlimmerPipeline::propose_batch(const std::vector<Proposal>& jobs) {
@@ -9620,8 +9811,7 @@ void MuseGlimmerPipeline::propose_batch(const std::vector<Proposal>& jobs) {
     }
     (void)stages_[0]->validate_propose_batch(jobs);
     const int blk = has_dflash() ? 16 : 16;
-    std::vector<MuseGlimmerTopKRow> u0, u1;
-    std::vector<uint16_t> h0, h1;
+    const size_t nr = stages_.size();
     size_t i = 0;
     while (i < jobs.size()) {
         size_t j = i;
@@ -9631,23 +9821,38 @@ void MuseGlimmerPipeline::propose_batch(const std::vector<Proposal>& jobs) {
             ++j;
         }
         std::vector<Proposal> chunk(jobs.begin() + (ptrdiff_t)i, jobs.begin() + (ptrdiff_t)j);
-        tp_parallel(
-            [&] { stages_[0]->propose_batch_shard(chunk, chunk_rows, u0, h0); },
-            [&] { stages_[1]->propose_batch_shard(chunk, chunk_rows, u1, h1); });
-        std::vector<MuseGlimmerTopKRow> merged(u0.size());
-        for (size_t k = 0; k < u0.size(); ++k) merged[k] = merge_tp2_topk_row(u0[k], u1[k]);
-        stages_[0]->finish_batch_selector(chunk, merged, h0);
+        std::vector<std::vector<MuseGlimmerTopKRow>> us(nr);
+        std::vector<std::vector<uint16_t>> hs(nr);
+        std::vector<std::function<void()>> jobs2;
+        jobs2.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs2.emplace_back([&, r] { stages_[r]->propose_batch_shard(chunk, chunk_rows, us[r], hs[r]); });
+        }
+        tp_parallel(jobs2);
+        std::vector<MuseGlimmerTopKRow> merged(us[0].size());
+        for (size_t k = 0; k < us[0].size(); ++k) {
+            MuseGlimmerTopKRow m = us[0][k];
+            for (size_t r = 1; r < nr; ++r) m = merge_tp2_topk_row(m, us[r][k]);
+            merged[k] = std::move(m);
+        }
+        stages_[0]->finish_batch_selector(chunk, merged, hs[0]);
         i = j;
     }
 }
 void MuseGlimmerPipeline::commit_batch(const std::vector<int>& counts) {
     if (!tp_mode_) { stages_.at(0)->commit_batch(counts); return; }
-    tp_parallel(
-        [&] { stages_[0]->commit_batch(counts); },
-        [&] { stages_[1]->commit_batch(counts); });
+    std::vector<std::function<void()>> jobs;
+    jobs.reserve(stages_.size());
+    for (size_t r = 0; r < stages_.size(); ++r) {
+        jobs.emplace_back([&, r] { stages_[r]->commit_batch(counts); });
+    }
+    tp_parallel(jobs);
 }
 bool MuseGlimmerPipeline::can_spec_tree() const {
-    if (tp_mode_) return stages_.size() == 2 && stages_[0]->can_spec_tree() && stages_[1]->can_spec_tree();
+    if (tp_mode_) {
+        for (auto& st : stages_) if (!st->can_spec_tree()) return false;
+        return true;
+    }
     return stages_.size() == 1 && stages_[0]->can_spec_tree();
 }
 int MuseGlimmerPipeline::dflash_propose_tree_slot(int slot, int anchor_tok, int anchor_pos, int k_depth, int tree_width,
@@ -9663,15 +9868,23 @@ int MuseGlimmerPipeline::dflash_propose_tree_slot(int slot, int anchor_tok, int 
         return out_plan.num_nodes;
     }
     if (tp_mode_) {
-        std::vector<MuseGlimmerTopKRow> u0, u1;
-        std::vector<uint16_t> sel_h0, sel_h1;
-        tp_parallel(
-            [&] { stages_[0]->dflash_propose_shard_slot(slot, anchor_tok, anchor_pos, k_clamped, u0, sel_h0); },
-            [&] { stages_[1]->dflash_propose_shard_slot(slot, anchor_tok, anchor_pos, k_clamped, u1, sel_h1); });
+        const size_t nr = stages_.size();
+        std::vector<std::vector<MuseGlimmerTopKRow>> us(nr);
+        std::vector<std::vector<uint16_t>> hs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->dflash_propose_shard_slot(slot, anchor_tok, anchor_pos, k_clamped, us[r], hs[r]); });
+        }
+        tp_parallel(jobs);
         std::vector<MuseGlimmerTopKRow> merged((size_t)k_clamped);
-        for (int e = 0; e < k_clamped; ++e) merged[(size_t)e] = merge_tp2_topk_row(u0[(size_t)e], u1[(size_t)e]);
+        for (int e = 0; e < k_clamped; ++e) {
+            MuseGlimmerTopKRow m = us[0][(size_t)e];
+            for (size_t r = 1; r < nr; ++r) m = merge_tp2_topk_row(m, us[r][(size_t)e]);
+            merged[(size_t)e] = std::move(m);
+        }
         return stages_[0]->dflash_finish_tree(anchor_tok, anchor_pos, k_clamped, tree_width,
-                                              merged, sel_h0, sp, tree_temp, use_tree_noise, seed_key, out_plan, tree_slope);
+                                              merged, hs[0], sp, tree_temp, use_tree_noise, seed_key, out_plan, tree_slope);
     }
     if (stages_.size() == 1) {
         return stages_[0]->dflash_propose_tree_slot(slot, anchor_tok, anchor_pos, k_clamped, tree_width,
@@ -9682,12 +9895,20 @@ int MuseGlimmerPipeline::dflash_propose_tree_slot(int slot, int anchor_tok, int 
 void MuseGlimmerPipeline::forward_topk_tree_slot(int slot, const MuseTreePlan& plan, int start_pos,
                                                  std::vector<MuseGlimmerTopKRow>& out_rows) {
     if (tp_mode_) {
-        std::vector<MuseGlimmerTopKRow> r0, r1;
-        tp_parallel(
-            [&] { stages_[0]->forward_topk_tree_slot(slot, plan, start_pos, r0); },
-            [&] { stages_[1]->forward_topk_tree_slot(slot, plan, start_pos, r1); });
-        out_rows.resize(r0.size());
-        for (size_t i = 0; i < r0.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        const size_t nr = stages_.size();
+        std::vector<std::vector<MuseGlimmerTopKRow>> rs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->forward_topk_tree_slot(slot, plan, start_pos, rs[r]); });
+        }
+        tp_parallel(jobs);
+        out_rows.resize(rs[0].size());
+        for (size_t i = 0; i < rs[0].size(); ++i) {
+            MuseGlimmerTopKRow m = rs[0][i];
+            for (size_t r = 1; r < nr; ++r) m = merge_tp2_topk_row(m, rs[r][i]);
+            out_rows[i] = std::move(m);
+        }
         return;
     }
     if (stages_.size() == 1) {
@@ -9699,14 +9920,22 @@ void MuseGlimmerPipeline::forward_topk_tree_slot(int slot, const MuseTreePlan& p
 void MuseGlimmerPipeline::forward_argmax_tree_slot(int slot, const MuseTreePlan& plan, int start_pos,
                                                    std::vector<int>& out_toks) {
     if (tp_mode_) {
-        std::vector<int> t0, t1;
-        std::vector<float> v0, v1;
-        tp_parallel(
-            [&] { stages_[0]->forward_argmax_tree_slot(slot, plan, start_pos, t0, &v0); },
-            [&] { stages_[1]->forward_argmax_tree_slot(slot, plan, start_pos, t1, &v1); });
-        out_toks.resize(t0.size());
-        for (size_t i = 0; i < t0.size(); ++i) {
-            out_toks[i] = (v1[i] > v0[i]) ? t1[i] : t0[i];
+        const size_t nr = stages_.size();
+        std::vector<std::vector<int>> ts(nr);
+        std::vector<std::vector<float>> vs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->forward_argmax_tree_slot(slot, plan, start_pos, ts[r], &vs[r]); });
+        }
+        tp_parallel(jobs);
+        out_toks.resize(ts[0].size());
+        for (size_t i = 0; i < ts[0].size(); ++i) {
+            size_t best = 0;
+            for (size_t r = 1; r < nr; ++r) {
+                if (vs[r][i] > vs[best][i]) best = r;
+            }
+            out_toks[i] = ts[best][i];
         }
         return;
     }
@@ -9719,12 +9948,20 @@ void MuseGlimmerPipeline::forward_argmax_tree_slot(int slot, const MuseTreePlan&
 void MuseGlimmerPipeline::forward_topk_slot(int slot, const std::vector<int32_t>& tokens, int start_pos,
                                             bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows) {
     if (tp_mode_) {
-        std::vector<MuseGlimmerTopKRow> r0, r1;
-        tp_parallel(
-            [&] { stages_[0]->forward_topk_slot(slot, tokens, start_pos, all_rows, r0); },
-            [&] { stages_[1]->forward_topk_slot(slot, tokens, start_pos, all_rows, r1); });
-        out_rows.resize(r0.size());
-        for (size_t i = 0; i < r0.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        const size_t nr = stages_.size();
+        std::vector<std::vector<MuseGlimmerTopKRow>> rs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->forward_topk_slot(slot, tokens, start_pos, all_rows, rs[r]); });
+        }
+        tp_parallel(jobs);
+        out_rows.resize(rs[0].size());
+        for (size_t i = 0; i < rs[0].size(); ++i) {
+            MuseGlimmerTopKRow m = rs[0][i];
+            for (size_t r = 1; r < nr; ++r) m = merge_tp2_topk_row(m, rs[r][i]);
+            out_rows[i] = std::move(m);
+        }
         return;
     }
     if (stages_.size() == 1) {
@@ -9737,9 +9974,12 @@ void MuseGlimmerPipeline::post_verify_commit_slot(int slot, int pos0, const int3
                                                   int n_commit, bool do_compact) {
     if (n_commit <= 0 || path_nodes == nullptr) return;
     if (tp_mode_) {
-        tp_parallel(
-            [&] { stages_[0]->post_verify_commit_slot(slot, pos0, path_nodes, n_commit, do_compact); },
-            [&] { stages_[1]->post_verify_commit_slot(slot, pos0, path_nodes, n_commit, do_compact); });
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->post_verify_commit_slot(slot, pos0, path_nodes, n_commit, do_compact); });
+        }
+        tp_parallel(jobs);
         return;
     }
     if (stages_.size() == 1) {
@@ -9750,8 +9990,7 @@ void MuseGlimmerPipeline::post_verify_commit_slot(int slot, int pos0, const int3
 }
 void MuseGlimmerPipeline::set_slot_position(int slot, int pos) {
     if (tp_mode_) {
-        stages_[0]->set_slot_position(slot, pos);
-        stages_[1]->set_slot_position(slot, pos);
+        for (auto& st : stages_) st->set_slot_position(slot, pos);
     } else {
         stages_.at(0)->set_slot_position(slot, pos);
     }
@@ -9781,17 +10020,17 @@ std::shared_ptr<MuseSlotSnapshot> MuseGlimmerPipeline::capture_slot_snapshot(
     const bool donor_ok = donor && donor->ranks.size() == stages_.size();
     uint64_t d2h_total = 0;
     if (tp_mode_) {
-        uint64_t b0 = 0, b1 = 0;
-        tp_parallel(
-            [&] {
-                snap->ranks[0] = stages_[0]->capture_slot_rank(
-                    slot, len, donor_ok ? &donor->ranks[0] : nullptr, donor_common, &b0);
-            },
-            [&] {
-                snap->ranks[1] = stages_[1]->capture_slot_rank(
-                    slot, len, donor_ok ? &donor->ranks[1] : nullptr, donor_common, &b1);
+        std::vector<uint64_t> bs(stages_.size(), 0);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] {
+                snap->ranks[r] = stages_[r]->capture_slot_rank(
+                    slot, len, donor_ok ? &donor->ranks[r] : nullptr, donor_common, &bs[r]);
             });
-        d2h_total = b0 + b1;
+        }
+        tp_parallel(jobs);
+        for (uint64_t b : bs) d2h_total += b;
     } else {
         for (size_t s = 0; s < stages_.size(); ++s) {
             uint64_t bs = 0;
@@ -9813,16 +10052,21 @@ bool MuseGlimmerPipeline::restore_slot_snapshot(int slot, const MuseSlotSnapshot
     }
     uint64_t h2d_total = 0;
     if (tp_mode_) {
-        bool ok0 = false, ok1 = false;
-        uint64_t b0 = 0, b1 = 0;
-        std::string w0, w1;
-        tp_parallel(
-            [&] { ok0 = stages_[0]->restore_slot_rank(slot, snap.ranks[0], target_len, skip_global_prefix, &b0, &w0); },
-            [&] { ok1 = stages_[1]->restore_slot_rank(slot, snap.ranks[1], target_len, skip_global_prefix, &b1, &w1); });
-        h2d_total = b0 + b1;
-        if (!ok0 || !ok1) {
-            if (out_why) *out_why = !ok0 ? w0 : w1;
-            return false;
+        std::vector<bool> oks(stages_.size(), false);
+        std::vector<uint64_t> bs(stages_.size(), 0);
+        std::vector<std::string> ws(stages_.size());
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { oks[r] = stages_[r]->restore_slot_rank(slot, snap.ranks[r], target_len, skip_global_prefix, &bs[r], &ws[r]); });
+        }
+        tp_parallel(jobs);
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            h2d_total += bs[r];
+            if (!oks[r]) {
+                if (out_why) *out_why = ws[r];
+                return false;
+            }
         }
     } else {
         for (size_t s = 0; s < stages_.size(); ++s) {
@@ -9838,14 +10082,22 @@ bool MuseGlimmerPipeline::restore_slot_snapshot(int slot, const MuseSlotSnapshot
 
 void MuseGlimmerPipeline::forward_argmax_tree(const MuseTreePlan& plan, int pos, std::vector<int>& out_toks) {
     if (tp_mode_) {
-        std::vector<int> t0, t1;
-        std::vector<float> v0, v1;
-        tp_parallel(
-            [&] { stages_[0]->forward_argmax_tree(plan, pos, nullptr, t0, &v0); },
-            [&] { stages_[1]->forward_argmax_tree(plan, pos, nullptr, t1, &v1); });
-        out_toks.resize(t0.size());
-        for (size_t i = 0; i < t0.size(); ++i) {
-            out_toks[i] = (v1[i] > v0[i]) ? t1[i] : t0[i];
+        const size_t nr = stages_.size();
+        std::vector<std::vector<int>> ts(nr);
+        std::vector<std::vector<float>> vs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->forward_argmax_tree(plan, pos, nullptr, ts[r], &vs[r]); });
+        }
+        tp_parallel(jobs);
+        out_toks.resize(ts[0].size());
+        for (size_t i = 0; i < ts[0].size(); ++i) {
+            size_t best = 0;
+            for (size_t r = 1; r < nr; ++r) {
+                if (vs[r][i] > vs[best][i]) best = r;
+            }
+            out_toks[i] = ts[best][i];
         }
         return;
     }
@@ -9859,12 +10111,20 @@ void MuseGlimmerPipeline::forward_argmax_tree(const MuseTreePlan& plan, int pos,
 void MuseGlimmerPipeline::forward_topk_tree(const MuseTreePlan& plan, int pos,
                                             std::vector<MuseGlimmerTopKRow>& out_rows) {
     if (tp_mode_) {
-        std::vector<MuseGlimmerTopKRow> r0, r1;
-        tp_parallel(
-            [&] { stages_[0]->forward_topk_tree(plan, pos, nullptr, r0); },
-            [&] { stages_[1]->forward_topk_tree(plan, pos, nullptr, r1); });
-        out_rows.resize(r0.size());
-        for (size_t i = 0; i < r0.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        const size_t nr = stages_.size();
+        std::vector<std::vector<MuseGlimmerTopKRow>> rs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->forward_topk_tree(plan, pos, nullptr, rs[r]); });
+        }
+        tp_parallel(jobs);
+        out_rows.resize(rs[0].size());
+        for (size_t i = 0; i < rs[0].size(); ++i) {
+            MuseGlimmerTopKRow m = rs[0][i];
+            for (size_t r = 1; r < nr; ++r) m = merge_tp2_topk_row(m, rs[r][i]);
+            out_rows[i] = std::move(m);
+        }
         return;
     }
     if (stages_.size() == 1) {
@@ -9877,9 +10137,12 @@ void MuseGlimmerPipeline::forward_topk_tree(const MuseTreePlan& plan, int pos,
 void MuseGlimmerPipeline::compact_kv_tree(int pos0, const int32_t* path_nodes, int n_commit) {
     if (n_commit <= 1 || path_nodes == nullptr) return;
     if (tp_mode_) {
-        tp_parallel(
-            [&] { stages_[0]->compact_kv_tree(pos0, path_nodes, n_commit); },
-            [&] { stages_[1]->compact_kv_tree(pos0, path_nodes, n_commit); });
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->compact_kv_tree(pos0, path_nodes, n_commit); });
+        }
+        tp_parallel(jobs);
     } else if (stages_.size() == 1) {
         stages_[0]->compact_kv_tree(pos0, path_nodes, n_commit);
     }
@@ -9888,9 +10151,12 @@ void MuseGlimmerPipeline::compact_kv_tree(int pos0, const int32_t* path_nodes, i
 void MuseGlimmerPipeline::post_verify_commit(int pos0, const int32_t* path_nodes, int n_commit, bool do_compact) {
     if (n_commit <= 0 || path_nodes == nullptr) return;
     if (tp_mode_) {
-        tp_parallel(
-            [&] { stages_[0]->post_verify_commit(pos0, path_nodes, n_commit, do_compact); },
-            [&] { stages_[1]->post_verify_commit(pos0, path_nodes, n_commit, do_compact); });
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->post_verify_commit(pos0, path_nodes, n_commit, do_compact); });
+        }
+        tp_parallel(jobs);
     } else if (stages_.size() == 1) {
         stages_[0]->post_verify_commit(pos0, path_nodes, n_commit, do_compact);
     } else {
@@ -9903,10 +10169,13 @@ void MuseGlimmerPipeline::read_last_logits_row(int row, std::vector<float>& out_
     const int V = config().vocab_size;
     out_row.resize((size_t)V);
     if (tp_mode_) {
-        const int v_off1 = stages_[1]->vocab_shard_offset();
-        tp_parallel(
-            [&] { stages_[0]->read_last_logits_row(row, out_row.data()); },
-            [&] { stages_[1]->read_last_logits_row(row, out_row.data() + v_off1); });
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            const int v_off = stages_[r]->vocab_shard_offset();
+            jobs.emplace_back([&, r, v_off] { stages_[r]->read_last_logits_row(row, out_row.data() + v_off); });
+        }
+        tp_parallel(jobs);
     } else {
         stages_.back()->read_last_logits_row(row, out_row.data());
     }
@@ -10158,7 +10427,12 @@ void MuseGlimmerPipeline::rollback_kv(int keep_pos) {
 
 void MuseGlimmerPipeline::reset_kv() {
     if (tp_mode_) {
-        tp_parallel([&] { stages_[0]->reset_kv(); }, [&] { stages_[1]->reset_kv(); });
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->reset_kv(); });
+        }
+        tp_parallel(jobs);
     } else {
         for (auto& st : stages_) st->reset_kv();
     }
@@ -10175,9 +10449,12 @@ int MuseGlimmerPipeline::dflash_max_k() const {
 void MuseGlimmerPipeline::dflash_ingest_committed(int pos0, int n_rows, int row_offset) {
     if (!has_dflash() || n_rows <= 0) return;
     if (tp_mode_) {
-        tp_parallel(
-            [&] { stages_[0]->dflash_ingest_last(pos0, n_rows, row_offset); },
-            [&] { stages_[1]->dflash_ingest_last(pos0, n_rows, row_offset); });
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->dflash_ingest_last(pos0, n_rows, row_offset); });
+        }
+        tp_parallel(jobs);
     } else if (stages_.size() == 1) {
         stages_[0]->dflash_ingest_last(pos0, n_rows, row_offset);
     } else {
@@ -10204,9 +10481,12 @@ void MuseGlimmerPipeline::dflash_ingest_committed(int pos0, int n_rows, int row_
 void MuseGlimmerPipeline::dflash_ingest_tree_path(int pos0, const int32_t* path_nodes, int n_commit) {
     if (!has_dflash() || n_commit <= 0 || path_nodes == nullptr) return;
     if (tp_mode_) {
-        tp_parallel(
-            [&] { stages_[0]->dflash_ingest_tree_path(pos0, path_nodes, n_commit); },
-            [&] { stages_[1]->dflash_ingest_tree_path(pos0, path_nodes, n_commit); });
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->dflash_ingest_tree_path(pos0, path_nodes, n_commit); });
+        }
+        tp_parallel(jobs);
     } else if (stages_.size() == 1) {
         stages_[0]->dflash_ingest_tree_path(pos0, path_nodes, n_commit);
     } else {
@@ -10224,14 +10504,22 @@ int MuseGlimmerPipeline::dflash_propose(int anchor_tok, int anchor_pos, int k, s
     if (k_clamped <= 0) return 0;
 
     if (tp_mode_) {
-        std::vector<MuseGlimmerTopKRow> u0, u1;
-        std::vector<uint16_t> sel_h0, sel_h1;
-        tp_parallel(
-            [&] { stages_[0]->dflash_propose_shard(anchor_tok, anchor_pos, k_clamped, u0, sel_h0); },
-            [&] { stages_[1]->dflash_propose_shard(anchor_tok, anchor_pos, k_clamped, u1, sel_h1); });
+        const size_t nr = stages_.size();
+        std::vector<std::vector<MuseGlimmerTopKRow>> us(nr);
+        std::vector<std::vector<uint16_t>> hs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->dflash_propose_shard(anchor_tok, anchor_pos, k_clamped, us[r], hs[r]); });
+        }
+        tp_parallel(jobs);
         std::vector<MuseGlimmerTopKRow> merged((size_t)k_clamped);
-        for (int e = 0; e < k_clamped; ++e) merged[(size_t)e] = merge_tp2_topk_row(u0[(size_t)e], u1[(size_t)e]);
-        return stages_[0]->dflash_finish_selector(anchor_tok, k_clamped, merged, sel_h0,
+        for (int e = 0; e < k_clamped; ++e) {
+            MuseGlimmerTopKRow m = us[0][(size_t)e];
+            for (size_t r = 1; r < nr; ++r) m = merge_tp2_topk_row(m, us[r][(size_t)e]);
+            merged[(size_t)e] = std::move(m);
+        }
+        return stages_[0]->dflash_finish_selector(anchor_tok, k_clamped, merged, hs[0],
                                                   out_drafts, sp, sampler, out_q_ids, out_q_probs, out_conf);
     }
     return stages_.back()->dflash_propose(anchor_tok, anchor_pos, k_clamped, out_drafts,
@@ -10251,15 +10539,23 @@ int MuseGlimmerPipeline::dflash_propose_tree(int anchor_tok, int anchor_pos, int
         return out_plan.num_nodes;
     }
     if (tp_mode_) {
-        std::vector<MuseGlimmerTopKRow> u0, u1;
-        std::vector<uint16_t> sel_h0, sel_h1;
-        tp_parallel(
-            [&] { stages_[0]->dflash_propose_shard(anchor_tok, anchor_pos, k_clamped, u0, sel_h0); },
-            [&] { stages_[1]->dflash_propose_shard(anchor_tok, anchor_pos, k_clamped, u1, sel_h1); });
+        const size_t nr = stages_.size();
+        std::vector<std::vector<MuseGlimmerTopKRow>> us(nr);
+        std::vector<std::vector<uint16_t>> hs(nr);
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(nr);
+        for (size_t r = 0; r < nr; ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->dflash_propose_shard(anchor_tok, anchor_pos, k_clamped, us[r], hs[r]); });
+        }
+        tp_parallel(jobs);
         std::vector<MuseGlimmerTopKRow> merged((size_t)k_clamped);
-        for (int e = 0; e < k_clamped; ++e) merged[(size_t)e] = merge_tp2_topk_row(u0[(size_t)e], u1[(size_t)e]);
+        for (int e = 0; e < k_clamped; ++e) {
+            MuseGlimmerTopKRow m = us[0][(size_t)e];
+            for (size_t r = 1; r < nr; ++r) m = merge_tp2_topk_row(m, us[r][(size_t)e]);
+            merged[(size_t)e] = std::move(m);
+        }
         return stages_[0]->dflash_finish_tree(anchor_tok, anchor_pos, k_clamped, tree_width,
-                                              merged, sel_h0, sp, tree_temp, use_tree_noise, seed_key, out_plan, tree_slope);
+                                              merged, hs[0], sp, tree_temp, use_tree_noise, seed_key, out_plan, tree_slope);
     }
     return stages_.back()->dflash_propose_tree(anchor_tok, anchor_pos, k_clamped, tree_width,
                                                sp, tree_temp, use_tree_noise, seed_key, out_plan, tree_slope);
@@ -10646,31 +10942,41 @@ int MuseGlimmerPipeline::max_seq_len() const { return stages_.front()->max_seq_l
 // ============================================================================================================
 MuseGlimmerModel::StagePrefixSnap MuseGlimmerPipeline::capture_slot_prefix_snapshot(int slot) {
     if (tp_mode_) {
-        MuseGlimmerModel::StagePrefixSnap s0, s1;
-        tp_parallel([&] { s0 = stages_[0]->capture_slot_prefix_snapshot(slot); },
-                    [&] { s1 = stages_[1]->capture_slot_prefix_snapshot(slot); });
-        // Per-rank KV shards differ (hkv_local rows each): keep rank 1's rings in
-        // s0.peer so restore can put each rank's own snapshot back on its stage.
-        s0.peer.push_back(std::move(s1));
-        return s0;
+        std::vector<MuseGlimmerModel::StagePrefixSnap> snaps(stages_.size());
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        for (size_t r = 0; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { snaps[r] = stages_[r]->capture_slot_prefix_snapshot(slot); });
+        }
+        tp_parallel(jobs);
+        // Per-rank KV shards differ (hkv_local rows each): keep ranks 1..n-1's
+        // rings in snaps[0].peer so restore can put each rank's own snapshot
+        // back on its stage.
+        for (size_t r = 1; r < snaps.size(); ++r) snaps[0].peer.push_back(std::move(snaps[r]));
+        return snaps[0];
     }
     return stages_.front()->capture_slot_prefix_snapshot(slot);
 }
 
 void MuseGlimmerPipeline::restore_slot_prefix_snapshot(int slot, const MuseGlimmerModel::StagePrefixSnap& snap) {
     if (tp_mode_) {
-        if (snap.peer.size() != 1) {
-            throw std::runtime_error("MuseGlimmerPipeline: TP2 prefix snapshot missing peer (rank 1) snapshot");
+        if (snap.peer.size() + 1 != stages_.size()) {
+            throw std::runtime_error("MuseGlimmerPipeline: TP prefix snapshot peer count mismatch");
         }
-        tp_parallel([&] { stages_[0]->restore_slot_prefix_snapshot(slot, snap); },
-                    [&] { stages_[1]->restore_slot_prefix_snapshot(slot, snap.peer.front()); });
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(stages_.size());
+        jobs.emplace_back([&] { stages_[0]->restore_slot_prefix_snapshot(slot, snap); });
+        for (size_t r = 1; r < stages_.size(); ++r) {
+            jobs.emplace_back([&, r] { stages_[r]->restore_slot_prefix_snapshot(slot, snap.peer[r - 1]); });
+        }
+        tp_parallel(jobs);
         return;
     }
     stages_.front()->restore_slot_prefix_snapshot(slot, snap);
 }
 
 std::string MuseGlimmerPipeline::describe() const {
-    std::string s = tp_mode_ ? "MuseGlimmer(TP=2): " : ("MuseGlimmer(PP=" + std::to_string(stages_.size()) + "): ");
+    std::string s = tp_mode_ ? ("MuseGlimmer(TP=" + std::to_string(stages_.size()) + "): ") : ("MuseGlimmer(PP=" + std::to_string(stages_.size()) + "): ");
     for (size_t i = 0; i < stages_.size(); ++i) {
         if (i) s += " | ";
         s += stages_[i]->describe();

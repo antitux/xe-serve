@@ -483,3 +483,13 @@ foreach(nh_gpu test_nemotron_h_moe_gpu test_nemotron_h_ops_gpu)
         target_link_libraries(${nh_gpu} PRIVATE ze_loader Threads::Threads)
     endif()
 endforeach()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tp4_ar.cpp")
+    add_executable(test_tp4_ar EXCLUDE_FROM_ALL
+        tests/test_tp4_ar.cpp
+        src/l0_runtime.cpp
+    )
+    target_include_directories(test_tp4_ar PRIVATE src)
+    target_compile_options(test_tp4_ar PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_tp4_ar PRIVATE ze_loader Threads::Threads)
+endif()

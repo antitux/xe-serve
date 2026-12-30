@@ -513,7 +513,7 @@ public:
     std::string dflash_stats() const;
 
 private:
-    void tp_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
+    void tp_parallel(std::vector<std::function<void()>>& rank_jobs);
     void ensure_decode_pinned(size_t elems, size_t n_bufs = 2);
     void release_pinned();
     bool setup_link();

@@ -161,17 +161,19 @@ inline void dsv41_ep_check_sync_error(uint32_t err_word, int rank) {
 // Shared coordinator between the two DeepSeek-V4.1 EP ranks (owned by DeepseekV41Pipeline, handed to both models via
 // DeepseekV41Options::ep_peer). Each model publishes its unmanaged peer-written device buffers here during init;
 // link_ep_peers() then resolves the remote pointer and uploads the device pointer tables.
+inline constexpr int kDsv41EpMaxSize = 4;  // max ranks (EP2 and Muse TP4 share this coordinator)
+
 struct Dsv41EpPeer {
     int size = 0;
     bool p2p = false;                 // direct peer VRAM path (else host-USM staging fallback)
     size_t recv_bytes = 0;            // 2 slots of recv buffer per rank
     int slot_rows = 0;                // rows per slot (max(kDsv41EpSmallMaxRows, kDsv41EpArTileRows))
     size_t slot_elems = 0;            // floats per slot (slot_rows * H)
-    void* rank_recv[2] = {nullptr, nullptr};   // each rank's peer-written recv buffer
-    void* rank_flags[2] = {nullptr, nullptr};  // each rank's published-epoch flag array
-    void* rank_host[2] = {nullptr, nullptr};   // each rank's host-fallback staging buffer (!p2p only)
-    bool linked[2] = {false, false};
-    bool experts_resident[2] = {false, false}; // NemoChonk: the rank holds every routed expert in VRAM (set at load)
+    void* rank_recv[kDsv41EpMaxSize] = {nullptr, nullptr, nullptr, nullptr};   // each rank's peer-written recv buffer
+    void* rank_flags[kDsv41EpMaxSize] = {nullptr, nullptr, nullptr, nullptr};  // each rank's published-epoch flag array
+    void* rank_host[kDsv41EpMaxSize] = {nullptr, nullptr, nullptr, nullptr};   // each rank's host-fallback staging buffer (!p2p only)
+    bool linked[kDsv41EpMaxSize] = {false, false, false, false};
+    bool experts_resident[kDsv41EpMaxSize] = {false, false, false, false}; // NemoChonk: the rank holds every routed expert in VRAM (set at load)
     // Host-fallback / pre-P2P barrier between the two worker threads (abort wakes a peer on failure).
     std::mutex mu;
     std::condition_variable cv;
@@ -189,7 +191,7 @@ struct Dsv41EpPeer {
 
     void publish_rank(int rank, void* recv, void* flags, void* host, size_t bytes, int rows, size_t elems, int ep_size) {
         std::lock_guard<std::mutex> lk(mu);
-        if (rank < 0 || rank >= 2) throw std::runtime_error("Fail-closed: bad Dsv41EpPeer rank");
+        if (rank < 0 || rank >= kDsv41EpMaxSize) throw std::runtime_error("Fail-closed: bad Dsv41EpPeer rank");
         if (recv_bytes == 0) {
             if (size != 0 && size != ep_size) {
                 throw std::runtime_error("Fail-closed: Dsv41EpPeer rank configurations disagree");
